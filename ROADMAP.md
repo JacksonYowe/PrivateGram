@@ -146,6 +146,24 @@ a chosen time away. Reuse the existing app-switcher cover and keep it up until u
 - `privategram://` links plus a Shortcut, so Instagram links from other apps open here.
 - Home or lock screen widget showing the last known unread count.
 
+### Parked: the real Instagram app running at home
+
+Not now (30 December 2026). An idea only; nothing below has been tested.
+
+- **Why:** the only route found to Instagram's music library, real @ mentions, polls and link
+  stickers, without Meta's app on the main phone.
+- **How:** Instagram runs on a phone at home. PrivateGram sends it the photo or video over a private
+  VPN, then shows its screen so the person can finish and post the story themselves.
+- **Virtual phone on a server:** possible, but Instagram may spot it as fake, the app may not run
+  well on a PC processor, and it could be slow. Never disguise it as a real phone.
+- **Real Android phone plugged into the server:** the better version if this is picked up again.
+- **iPad:** can't be remote-controlled well enough by another app. Fine used by hand: AirDrop the
+  story to it and post from there. A "Send to iPad" button in the story composer would help.
+- **Costs:** a new login on the account, some delay, sound needs streaming too, and it stops when the
+  home internet does.
+- **Look at it again if:** the website story test (Step 0) fails, or music and mentions are missed
+  often enough to be worth it.
+
 ## Decided against
 
 - Follow, like, unfollow or message automation, and more frequent checking: risks the account.
