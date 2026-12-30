@@ -208,8 +208,10 @@ enum Privacy {
       if (window.top !== window) return;
       // The Messages inbox only lists names and last messages on a desktop-width page, so it's
       // laid out at that width (and its list enlarged to fill the phone by the restyle sheet).
+      // Zoom is locked there too: iOS otherwise zooms in on a text box (search, a note reply),
+      // which scrolls the page, makes Instagram close the reply, and leaves the inbox stuck.
       const viewportFor = () => /^\/direct\/inbox\/?$/.test(location.pathname)
-        ? 'width=1264' : 'width=device-width, initial-scale=1, maximum-scale=1';
+        ? 'width=1264, maximum-scale=' + (Math.min(screen.width, screen.height) / 1264).toFixed(4) + ', user-scalable=no' : 'width=device-width, initial-scale=1, maximum-scale=1';
       let VIEWPORT = viewportFor();
       const fixViewport = () => {
         VIEWPORT = viewportFor();

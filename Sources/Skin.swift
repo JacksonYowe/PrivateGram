@@ -149,6 +149,7 @@ enum Skin {
         const bottomBar = rect.width > 0 && rect.height > 0 && Math.abs(rect.bottom - innerHeight) < 4;
         // Is anything (a sheet, dialog, banner, toast) drawn on top of Instagram's bar?
         let covered = [...document.querySelectorAll('[role="dialog"]')].some(d => {
+          if (d.closest('[data-pg-note]')) return false; // a note's reply card leaves the tab bar up
           const r = d.getBoundingClientRect();
           return r.width > 0 && r.height > 0 && getComputedStyle(d).visibility !== 'hidden';
         });
@@ -320,10 +321,52 @@ enum Skin {
         } else { lastTap = now; lastX = e.clientX; lastY = e.clientY; }
       }, true);
 
+      // Messages inbox: mark the reply card that opens when you tap a note, so the restyle sheet
+      // can enlarge it like the rest of the inbox. Done as the card is added, before it's drawn.
+      let lastNote = false;
+      const noteOpen = () => !!document.querySelector('[data-pg-note]');
+      const markNotes = () => {
+        if (!lastNote && !/^\/direct\/inbox\/?$/.test(location.pathname)) return;
+        for (const box of document.querySelectorAll('[role="dialog"] [role="textbox"]')) {
+          const card = box.closest('[role="dialog"]');
+          if (card.closest('[data-pg-note], [role="navigation"]')) continue;
+          for (let el = card, i = 0; el && el !== document.body && i < 6; el = el.parentElement, i++) {
+            if (getComputedStyle(el).position !== 'fixed') continue;
+            if (el.getBoundingClientRect().width < 600) el.setAttribute('data-pg-note', '');
+            break;
+          }
+        }
+        const open = noteOpen();
+        if (open !== lastNote) { lastNote = open; post({ type: 'note', open }); }
+      };
+      // Instagram closes that card whenever the page scrolls or resizes, which is exactly what the
+      // keyboard appearing does. While a card is open those events stop here. (The app also holds
+      // the page still, so nothing really moves.)
+      const holdStill = (e) => {
+        if (noteOpen() && (e.target === document || e.target === window || e.target === window.visualViewport)) e.stopImmediatePropagation();
+      };
+      for (const type of ['scroll', 'resize']) {
+        addEventListener(type, holdStill, true);
+        if (window.visualViewport) visualViewport.addEventListener(type, holdStill, true);
+      }
+
+      // Tapping outside the card closes it. Swallow the rest of that tap, so it doesn't also open
+      // (and mark as read) whichever chat happens to be underneath.
+      let closingTap = false;
+      const onList = (e) => e.target instanceof Element && !!e.target.closest('main [role="navigation"]');
+      addEventListener('pointerdown', (e) => { closingTap = noteOpen() && onList(e); }, true);
+      addEventListener('click', (e) => {
+        if (!closingTap) return;
+        closingTap = false;
+        if (onList(e)) { e.preventDefault(); e.stopImmediatePropagation(); }
+      }, true);
+
       const start = () => {
         scan();
+        markNotes();
         // At most four checks a second, however busy the page is.
         new MutationObserver(() => {
+          markNotes();
           if (!pending) { pending = true; setTimeout(() => { pending = false; scan(); }, 250); }
         }).observe(document.documentElement, { childList: true, subtree: true });
         addEventListener('resize', scan);

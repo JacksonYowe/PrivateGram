@@ -18,6 +18,8 @@ final class BrowserViewController: UIViewController {
     private var lastNavSeen = Date.distantPast
     private var revealWork: DispatchWorkItem?
     private var avatarKey: String?
+    /// A note's reply card is open in the Messages inbox (see `scrollViewDidScroll`).
+    private var noteOpen = false
     private let errorView = UILabel()
     private let tabBar = SkinTabBar()
     /// The app's back arrow in an open chat (the website has none on a phone-sized screen).
@@ -28,12 +30,26 @@ final class BrowserViewController: UIViewController {
     private let searchResults = UITableView()
     private var searchRows: [SearchRow] = []
     private var searchWork: DispatchWorkItem?
+    /// Goes up whenever the search moves on, so late answers to an old search are ignored.
+    private var searchToken = 0
+    /// "All" (profiles, plus posts for the words you typed) or "Profiles" (accounts only).
+    private let searchScope = UISegmentedControl(items: ["All", "Profiles"])
+    private let searchScopeBar = UIView()
+    private static let profilesOnlyKey = "searchProfilesOnly"
+    private var profilesOnly: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.profilesOnlyKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.profilesOnlyKey) }
+    }
     private let avatarCache = NSCache<NSURL, UIImage>()
     private static let imageSession: URLSession = {
         let c = URLSessionConfiguration.ephemeral; c.httpCookieStorage = nil; c.httpShouldSetCookies = false
         return URLSession(configuration: c)
     }()
-    struct SearchRow { var username = ""; var title = ""; var subtitle = ""; var avatar: URL?; var verified = false; var isQuery = false }
+    struct SearchRow {
+        enum Kind { case user, posts, openUsername, message }
+        var kind = Kind.user
+        var username = ""; var title = ""; var subtitle = ""; var avatar: URL?; var verified = false
+    }
     private var webBottomToTabBar: NSLayoutConstraint!
     private var webBottomToSafeArea: NSLayoutConstraint!
     private var urlObservation: NSKeyValueObservation?
@@ -86,21 +102,47 @@ final class BrowserViewController: UIViewController {
             searchBar.heightAnchor.constraint(equalToConstant: 50),
         ])
 
+        searchScope.selectedSegmentIndex = profilesOnly ? 1 : 0
+        searchScope.overrideUserInterfaceStyle = .dark
+        searchScope.accessibilityLabel = "Search for"
+        searchScope.addTarget(self, action: #selector(searchScopeChanged), for: .valueChanged)
+        searchScope.translatesAutoresizingMaskIntoConstraints = false
+        searchScopeBar.backgroundColor = .black
+        searchScopeBar.isHidden = true
+        searchScopeBar.translatesAutoresizingMaskIntoConstraints = false
+        searchScopeBar.addSubview(searchScope)
+        view.addSubview(searchScopeBar)
+        NSLayoutConstraint.activate([
+            searchScopeBar.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
+            searchScopeBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            searchScopeBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            searchScopeBar.heightAnchor.constraint(equalToConstant: 48),
+            searchScope.leadingAnchor.constraint(equalTo: searchScopeBar.leadingAnchor, constant: 16),
+            searchScope.trailingAnchor.constraint(equalTo: searchScopeBar.trailingAnchor, constant: -16),
+            searchScope.centerYAnchor.constraint(equalTo: searchScopeBar.centerYAnchor),
+            searchScope.heightAnchor.constraint(equalToConstant: 34),
+        ])
+
         searchResults.dataSource = self
         searchResults.delegate = self
         searchResults.backgroundColor = .black
         searchResults.separatorColor = UIColor.white.withAlphaComponent(0.1)
-        searchResults.rowHeight = 56
+        searchResults.rowHeight = 64
         searchResults.keyboardDismissMode = .onDrag
         searchResults.isHidden = true
         searchResults.translatesAutoresizingMaskIntoConstraints = false
         searchResults.register(UITableViewCell.self, forCellReuseIdentifier: "hit")
         view.addSubview(searchResults)
+        // The list stops above whichever is higher, the tab bar or the keyboard.
+        let fillDown = searchResults.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        fillDown.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            searchResults.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
+            searchResults.topAnchor.constraint(equalTo: searchScopeBar.bottomAnchor),
             searchResults.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             searchResults.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            searchResults.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            fillDown,
+            searchResults.bottomAnchor.constraint(lessThanOrEqualTo: tabBar.topAnchor),
+            searchResults.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor),
         ])
         installWebView()
 
@@ -189,6 +231,7 @@ final class BrowserViewController: UIViewController {
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.delegate = self
 
         let refresh = UIRefreshControl()
         refresh.addTarget(self, action: #selector(pullToRefresh(_:)), for: .valueChanged)
@@ -216,6 +259,7 @@ final class BrowserViewController: UIViewController {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.revealWebNav = false
+                self.noteOpen = false
                 // Only Instagram's own pages get the native bar (the bar reports come from them).
                 if !Privacy.host(self.webView.url?.host, isWithin: "instagram.com") { self.signedInWithNativeNav = false }
                 self.updateChrome()
@@ -235,6 +279,8 @@ final class BrowserViewController: UIViewController {
         urlObservation = nil
         old.navigationDelegate = nil
         old.uiDelegate = nil
+        old.scrollView.delegate = nil
+        noteOpen = false
         old.stopLoading()
         old.configuration.userContentController.removeAllUserScripts()
         old.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -639,9 +685,11 @@ final class BrowserViewController: UIViewController {
         if onSearchScreen != !searchBar.isHidden {
             searchBar.isHidden = !onSearchScreen
             if !searchBar.isHidden { view.bringSubviewToFront(searchBar) }
-            else { searchBar.resignFirstResponder(); hideSearchResults() }
+            else { searchBar.resignFirstResponder(); searchBar.setShowsCancelButton(false, animated: false); hideSearchResults() }
         }
-        if onSearchScreen, !searchBar.isFirstResponder {
+        updateScopeBar()
+        // (Leave what you typed alone while the results list is up, even with the keyboard away.)
+        if onSearchScreen, !searchBar.isFirstResponder, searchResults.isHidden {
             // Show the current query on a results page; empty on the Explore grid.
             searchBar.text = URLComponents(url: webView.url ?? Self.home, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "q" })?.value?.removingPercentEncoding
@@ -669,6 +717,7 @@ final class BrowserViewController: UIViewController {
     }
 
     private func tabSelected(_ tab: Skin.Tab) {
+        if !searchResults.isHidden || searchBar.isFirstResponder { endSearch() }
         // Tapping the tab you're already on scrolls to the top; tapping again at the top refreshes,
         // like the real app.
         if tab == tabBar.selected, Skin.tab(for: currentPath, profilePath: profilePath) == tab {
@@ -706,6 +755,7 @@ final class BrowserViewController: UIViewController {
         guard let msg = body as? [String: Any] else { return }
         if msg["type"] as? String == "share" { presentShareSheet(msg); return }
         if msg["type"] as? String == "shareProfile" { presentProfileShare(); return }
+        if msg["type"] as? String == "note" { noteOpen = msg["open"] as? Bool ?? false; return }
         if msg["type"] as? String == "badges" {
             let dms = ((msg["dms"] as? Int) ?? (msg["dms"] as? Double).map(Int.init)).map { max(0, min($0, 999)) }
             let activity = msg["activity"] as? Bool
@@ -1047,31 +1097,72 @@ private extension UIImage {
 extension BrowserViewController: UISearchBarDelegate {
     func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
         searchBar.setShowsCancelButton(true, animated: true)
+        updateScopeBar()
+        // Tapping back into an earlier search brings its suggestions back.
+        if searchResults.isHidden { self.searchBar(searchBar, textDidChange: searchBar.text ?? "") }
+    }
+
+    func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
+        updateScopeBar()
+        // iOS greys out Cancel once the keyboard is gone; keep it working while results show.
+        DispatchQueue.main.async { [weak self] in self?.enableCancelButton(in: searchBar) }
+    }
+
+    private func enableCancelButton(in view: UIView) {
+        for sub in view.subviews where sub !== searchBar.searchTextField {
+            if let button = sub as? UIButton { button.isEnabled = true }
+            enableCancelButton(in: sub)
+        }
     }
 
     func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
-        searchBar.setShowsCancelButton(false, animated: true)
-        searchBar.text = nil
-        searchBar.resignFirstResponder()
-        hideSearchResults()
+        endSearch()
         if Skin.path(currentPath, isIn: "/explore/search") {
             safeLoad(URL(string: "https://www.instagram.com/explore/")!)
         }
     }
 
-    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+    /// Puts search away: no text, no keyboard, no list.
+    private func endSearch() {
+        searchBar.setShowsCancelButton(false, animated: true)
+        searchBar.text = nil
+        hideSearchResults()
         searchBar.resignFirstResponder()
-        loadKeywordResults((searchBar.text ?? ""))
+        updateScopeBar()
     }
 
-    /// Typing: debounce, then ask Instagram for matching accounts and list them live.
+    /// The Search key: posts for the words you typed, or in Profiles mode a wider profile search.
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if profilesOnly {
+            guard !query.isEmpty else { return }
+            startProfileSearch(query, wide: true, delay: 0)
+            searchBar.resignFirstResponder()
+        } else {
+            searchBar.resignFirstResponder()
+            loadKeywordResults(query)
+        }
+    }
+
+    /// Typing: wait for a pause, then ask Instagram for matching accounts and list them live.
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        searchWork?.cancel()
         guard !query.isEmpty else { hideSearchResults(); return }
-        let work = DispatchWorkItem { [weak self] in self?.fetchAccounts(query) }
-        searchWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+        startProfileSearch(query, wide: false, delay: 0.35)
+    }
+
+    @objc private func searchScopeChanged() {
+        profilesOnly = searchScope.selectedSegmentIndex == 1
+        UISelectionFeedbackGenerator().selectionChanged()
+        let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty { startProfileSearch(query, wide: false, delay: 0) }
+    }
+
+    /// The All / Profiles switch shows while you're searching, and leaves Explore alone otherwise.
+    private func updateScopeBar() {
+        let show = !searchBar.isHidden && (searchBar.isFirstResponder || !searchResults.isHidden)
+        searchScopeBar.isHidden = !show
+        if show { view.bringSubviewToFront(searchScopeBar) }
     }
 
     private func loadKeywordResults(_ text: String) {
@@ -1085,97 +1176,186 @@ extension BrowserViewController: UISearchBarDelegate {
     }
 
     private func hideSearchResults() {
+        searchWork?.cancel()
+        searchToken += 1
         searchRows = []
         searchResults.isHidden = true
+        updateScopeBar()
     }
 
-    /// Queries Instagram's own account-search endpoint from the logged-in page (cookies + app id).
-    private func fetchAccounts(_ query: String) {
-        guard let enc = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
-        // Body of an async function; `q` arrives via the arguments dictionary below.
-        let js = #"""
+    private func startProfileSearch(_ query: String, wide: Bool, delay: TimeInterval) {
+        searchWork?.cancel()
+        searchToken += 1
+        let token = searchToken
+        let work = DispatchWorkItem { [weak self] in self?.fetchAccounts(query, wide: wide, token: token) }
+        searchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        // First search: say so straight away. Later ones keep the old list up until the new one lands.
+        if searchResults.isHidden { showSearchRows([SearchRow(kind: .message, title: "Searching\u{2026}")]) }
+    }
+
+    private func showSearchRows(_ rows: [SearchRow]) {
+        searchRows = rows
+        searchResults.reloadData()
+        searchResults.isHidden = false
+        view.bringSubviewToFront(searchResults)
+        updateScopeBar()
+        view.bringSubviewToFront(searchBar)
+    }
+
+    /// Runs the profile search built into Instagram's own page, through the page's own code. The
+    /// plain web addresses for this (account_serp, topsearch) were removed and now answer 404;
+    /// asking the page keeps working when Instagram renumbers its internal queries.
+    /// Instagram gives at most five profiles per search, and none for some half-typed names, so
+    /// this also follows up to three of its keyword suggestions: until something matches while
+    /// you type, or all three for a wide search.
+    private static let profileSearchJS = #"""
+        const pause = (ms) => new Promise(r => setTimeout(r, ms));
+        let query, env, relay;
+        for (let i = 0; i < 12 && !relay; i++) {
+          try {
+            query = require('PolarisAPITopsearchQuery.graphql');
+            env = require('PolarisRelayEnvironment');
+            relay = require('relay-runtime');
+          } catch (_) { relay = null; await pause(300); }
+        }
+        if (!relay) return JSON.stringify({ error: 'unavailable' });
+        const locate = (o, key, depth) => {
+          if (!o || typeof o !== 'object' || depth > 6) return null;
+          if (Array.isArray(o[key])) return o[key];
+          for (const k of Object.keys(o)) { const hit = locate(o[k], key, depth + 1); if (hit) return hit; }
+          return null;
+        };
+        const ask = async (text) => {
+          const work = relay.fetchQuery(env.default || env, query.default || query, { data: {
+            context: 'blended', include_reel: 'true', query: text, rank_token: '', search_session_id: '',
+            search_surface: 'web_top_search' } }).toPromise();
+          const data = await Promise.race([work, pause(8000).then(() => { throw new Error('timeout'); })]);
+          const users = locate(data, 'users', 0);
+          if (!users) throw new Error('shape');
+          const words = locate(data, 'list', 0) || [];
+          return { users, words: words.map(w => w && w.keyword && w.keyword.name).filter(Boolean) };
+        };
+        const found = new Map();
+        const keep = (users) => { for (const x of users) {
+          const u = x.user || x;
+          if (u.username && !found.has(u.username)) found.set(u.username,
+            { u: u.username, n: u.full_name || '', v: !!u.is_verified, a: u.profile_pic_url || '' });
+        } };
         try {
-          const r = await fetch('/api/v1/fbsearch/account_serp/?query=' + q,
-            { headers: { 'x-ig-app-id': '936619743392459' }, credentials: 'include' });
-          if (!r.ok) return '[]';
-          const j = await r.json();
-          return JSON.stringify((j.users || []).slice(0, 12).map(x => {
-            const u = x.user || x;
-            return { u: u.username || '', n: u.full_name || '', v: !!u.is_verified, a: u.profile_pic_url || '' };
-          }).filter(x => x.u));
-        } catch (_) { return '[]'; }
+          const first = await ask(q);
+          keep(first.users);
+          for (const word of first.words.filter(w => w.toLowerCase() !== q.toLowerCase()).slice(0, 3)) {
+            if (!wide && found.size > 0) break;
+            try { keep((await ask(word)).users); } catch (_) { break; }
+          }
+          return JSON.stringify({ users: [...found.values()] });
+        } catch (e) { return JSON.stringify({ error: String((e && e.message) || e).slice(0, 80) }); }
         """#
-        webView.callAsyncJavaScript(js, arguments: ["q": enc], in: nil, in: .page) { [weak self] result in
-            guard let self else { return }
-            #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("-pgSearchDemo"),
-               let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let dbg: String
-                switch result { case .success(let v): dbg = "OK: \(v as? String ?? String(describing: v))"; case .failure(let e): dbg = "FAIL: \(e)" }
-                try? dbg.write(to: docs.appendingPathComponent("fetchdbg.txt"), atomically: true, encoding: .utf8)
-            }
-            #endif
-            // Ignore stale responses if the query moved on.
-            guard searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
-            var rows: [SearchRow] = [SearchRow(title: "See results for \u{201C}\(query)\u{201D}", isQuery: true)]
-            if case .success(let v) = result, let text = v as? String,
-               let data = text.data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                for item in arr {
-                    guard let u = item["u"] as? String, !u.isEmpty else { continue }
-                    let avatar = (item["a"] as? String).flatMap(URL.init(string:))
-                    rows.append(SearchRow(username: u, title: u, subtitle: item["n"] as? String ?? "",
-                                          avatar: avatar, verified: item["v"] as? Bool ?? false))
+
+    private func fetchAccounts(_ query: String, wide: Bool, token: Int) {
+        webView.callAsyncJavaScript(Self.profileSearchJS, arguments: ["q": query, "wide": wide],
+                                    in: nil, in: .page) { [weak self] result in
+            guard let self, token == searchToken, onSearchScreen else { return }
+            var users: [SearchRow]?
+            if case .success(let v) = result, let data = (v as? String)?.data(using: .utf8),
+               let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = answer["users"] as? [[String: Any]] {
+                users = list.compactMap { item in
+                    guard let u = item["u"] as? String, Self.isUsername(u) else { return nil }
+                    return SearchRow(username: u, title: u, subtitle: item["n"] as? String ?? "",
+                                     avatar: (item["a"] as? String).flatMap(URL.init(string:)),
+                                     verified: item["v"] as? Bool ?? false)
                 }
             }
-            searchRows = rows
-            searchResults.isHidden = false
-            view.bringSubviewToFront(searchResults)
-            view.bringSubviewToFront(searchBar)
-            searchResults.reloadData()
+            #if DEBUG
+            if users == nil { print("[pg] profile search failed:", result) }
+            #endif
+            showSearchRows(rows(for: query, users: users))
         }
+    }
+
+    /// nil users = the search itself failed, which is said out loud rather than shown as "nothing found".
+    private func rows(for query: String, users: [SearchRow]?) -> [SearchRow] {
+        var rows: [SearchRow] = []
+        if !profilesOnly { rows.append(SearchRow(kind: .posts, title: "See posts for \u{201C}\(query)\u{201D}")) }
+        rows += users ?? []
+        if users == nil {
+            rows.append(SearchRow(kind: .message, title: "Profile search isn\u{2019}t working right now. Try again in a moment."))
+        } else if users?.isEmpty == true {
+            rows.append(SearchRow(kind: .message, title: "No profiles found"))
+        }
+        // Know the exact username? This opens it without needing search at all.
+        let name = query.hasPrefix("@") ? String(query.dropFirst()) : query
+        if profilesOnly || users?.isEmpty != false, Self.isUsername(name),
+           users?.contains(where: { $0.username.lowercased() == name.lowercased() }) != true {
+            rows.append(SearchRow(kind: .openUsername, username: name, title: "Open @\(name)"))
+        }
+        return rows
+    }
+
+    private static func isUsername(_ text: String) -> Bool {
+        text.range(of: #"^[A-Za-z0-9._]{1,30}$"#, options: .regularExpression) != nil
     }
 }
 
 // MARK: - Search results list
 
 extension BrowserViewController: UITableViewDataSource, UITableViewDelegate {
+    /// While you reply to a note, keep the page where it is: iOS scrolls it when the keyboard comes
+    /// up, which pushes the reply card off the screen (it already sits clear of the keyboard).
+    /// (The search list shares this callback, being a scroll view too.)
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard noteOpen, scrollView === webView.scrollView, scrollView.contentOffset != .zero else { return }
+        scrollView.contentOffset = .zero
+    }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { searchRows.count }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "hit", for: indexPath)
         let row = searchRows[indexPath.row]
         cell.backgroundColor = .clear
-        cell.selectionStyle = .gray
+        cell.selectionStyle = row.kind == .message ? .none : .gray
         var config = UIListContentConfiguration.subtitleCell()
+        config.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+        config.imageProperties.reservedLayoutSize = CGSize(width: 44, height: 44) // text lines up in every row
         config.textProperties.color = .white
         config.secondaryTextProperties.color = UIColor.white.withAlphaComponent(0.55)
-        config.imageProperties.cornerRadius = row.isQuery ? 0 : 22
+        config.imageProperties.cornerRadius = row.kind == .user ? 22 : 0
         config.imageProperties.maximumSize = CGSize(width: 44, height: 44)
-        if row.isQuery {
-            config.text = row.title
-            config.secondaryText = nil
+        config.text = row.title
+        switch row.kind {
+        case .posts:
             config.image = UIImage(systemName: "magnifyingglass")?.withTintColor(.white, renderingMode: .alwaysOriginal)
-        } else {
-            config.text = row.verified ? "\(row.username)  ✔︎" : row.username
+        case .openUsername:
+            config.image = UIImage(systemName: "person.crop.circle")?.withTintColor(.white, renderingMode: .alwaysOriginal)
+        case .message:
+            config.textProperties.color = UIColor.white.withAlphaComponent(0.55)
+        case .user:
+            if row.verified { config.text = "\(row.username)  \u{2714}\u{FE0E}" }
             config.secondaryText = row.subtitle.isEmpty ? nil : row.subtitle
             config.image = placeholderAvatar()
-            if let url = row.avatar { loadAvatar(url, into: tableView, at: indexPath) }
         }
         cell.contentConfiguration = config
+        if row.kind == .user, let url = row.avatar { loadAvatar(url, into: cell, in: tableView, at: indexPath) }
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        guard indexPath.row < searchRows.count else { return }
         let row = searchRows[indexPath.row]
-        searchBar.resignFirstResponder()
-        hideSearchResults()
-        if row.isQuery {
-            loadKeywordResults(searchBar.text ?? "")
-        } else if row.username.range(of: #"^[A-Za-z0-9._]{1,40}$"#, options: .regularExpression) != nil,
-                  let url = URL(string: "https://www.instagram.com/\(row.username)/") {
-            searchBar.text = nil
+        switch row.kind {
+        case .message:
+            return
+        case .posts:
+            let query = searchBar.text ?? ""
+            searchBar.resignFirstResponder()
+            loadKeywordResults(query)
+        case .user, .openUsername:
+            guard Self.isUsername(row.username), let url = URL(string: "https://www.instagram.com/\(row.username)/") else { return }
+            endSearch()
             safeLoad(url)
         }
     }
@@ -1191,9 +1371,9 @@ extension BrowserViewController: UITableViewDataSource, UITableViewDelegate {
     }
 
     /// Avatars are fetched cookie-free from Instagram's image servers, cached in memory.
-    private func loadAvatar(_ url: URL, into tableView: UITableView, at indexPath: IndexPath) {
+    private func loadAvatar(_ url: URL, into cell: UITableViewCell, in tableView: UITableView, at indexPath: IndexPath) {
         if let cached = avatarCache.object(forKey: url as NSURL) {
-            setCellImage(cached, tableView, indexPath); return
+            setImage(cached, on: cell); return
         }
         guard let host = url.host?.lowercased(),
               Privacy.host(host, isWithin: "fbcdn.net") || Privacy.host(host, isWithin: "cdninstagram.com") else { return }
@@ -1205,14 +1385,13 @@ extension BrowserViewController: UITableViewDataSource, UITableViewDelegate {
             DispatchQueue.main.async {
                 // Still the same row, and the query hasn't changed underneath it?
                 guard indexPath.row < self.searchRows.count, self.searchRows[indexPath.row].avatar == url else { return }
-                self.setCellImage(image, tableView, indexPath)
+                if let cell = tableView.cellForRow(at: indexPath) { self.setImage(image, on: cell) }
             }
         }.resume()
     }
 
-    private func setCellImage(_ image: UIImage, _ tableView: UITableView, _ indexPath: IndexPath) {
-        guard let cell = tableView.cellForRow(at: indexPath),
-              var config = cell.contentConfiguration as? UIListContentConfiguration else { return }
+    private func setImage(_ image: UIImage, on cell: UITableViewCell) {
+        guard var config = cell.contentConfiguration as? UIListContentConfiguration else { return }
         config.image = image
         config.imageProperties.cornerRadius = 22
         config.imageProperties.maximumSize = CGSize(width: 44, height: 44)
