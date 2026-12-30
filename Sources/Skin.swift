@@ -82,11 +82,16 @@ enum Skin {
     /// Per-screen CSS (keys: all, home, reels, explore, inbox, direct, stories, post, other).
     static let styles: [String: String] = Restyle.css
 
+    static let hideKey = "hideSuggested"
+    /// Hide suggested posts and ads on Home. On unless switched off in the Privacy panel.
+    static var hidesExtras: Bool { UserDefaults.standard.object(forKey: hideKey) as? Bool ?? true }
+
     static var script: String {
         let data = (try? JSONSerialization.data(withJSONObject: styles)) ?? Data("{}".utf8)
         return scriptTemplate
             .replacingOccurrences(of: "__PG_STYLES__", with: String(decoding: data, as: UTF8.self))
             .replacingOccurrences(of: "__PG_BADGES__", with: badgeJS)
+            .replacingOccurrences(of: "__PG_HIDE__", with: hidesExtras ? "true" : "false")
     }
 
     private static let scriptTemplate = #"""
@@ -115,14 +120,106 @@ enum Skin {
 
       let nav = null, last = '';
       const report = (m) => { const r = JSON.stringify(m); if (r !== last) { last = r; post(m); } };
-      let lastBadges = '';
+      let lastBadges = '', lastBadgeAt = 0;
       const BADGES = () => __PG_BADGES__;
+
+      // Is what this app relies on still there? Asked once per visit, after the page has settled,
+      // and only about things that should be on this screen. Sends yes/no per feature, nothing else.
+      let lastPath = '', visit = 0, myProfile = null;
+      const has = (s) => !!document.querySelector(s);
+      const health = () => {
+        const p = location.pathname, r = {};
+        const like = 'svg[aria-label="Like"], svg[aria-label="Unlike"]';
+        if (p === '/') {
+          const posts = has('article');
+          if (!posts && !nav) return null; // signed out, or never loaded
+          r.feed = posts;
+          r.bar = !!nav;
+          r.unread = has('svg[aria-label="Messages"]');
+          r.activity = has('svg[aria-label="Notifications"]');
+          if (posts) {
+            r.like = has(like);
+            r.share = has('svg[aria-label="Share" i], svg[aria-label="Share post" i]');
+          }
+        } else if (/^\/reels?\//.test(p)) {
+          if (!has('video')) return null;
+          r.reels = has('main[role="main"] > div:first-child > div video');
+          r.like = has(like);
+        } else if (/^\/direct\/inbox\/?$/.test(p)) {
+          if (!has('main')) return null;
+          r.inbox = has('main div[role="navigation"]');
+        } else if (/^\/direct\/t\//.test(p)) {
+          if (!has('[role="textbox"], textarea')) return null;
+          r.chat = has('svg[aria-label="Audio call"]');
+        } else if (/^\/explore\/?$/.test(p)) {
+          if (!has('main')) return null;
+          r.searchbox = has('[data-pg-searchbox]');
+        } else if (myProfile && p.replace(/\/$/, '') === myProfile.replace(/\/$/, '')) {
+          r.shareProfile = has('[data-pg-shareprofile]');
+        } else return null;
+        const lang = document.documentElement.lang;
+        if (lang) r.english = /^en/i.test(lang);
+        return r;
+      };
+      const healthSoon = () => {
+        const mine = ++visit;
+        setTimeout(() => {
+          if (mine !== visit || document.hidden || !navigator.onLine || document.readyState !== 'complete' || has('[role="dialog"]')) return;
+          const checks = health();
+          if (checks) post({ type: 'health', checks });
+        }, 9000);
+      };
+
+      // Hide suggested posts and ads on Home, going by Instagram's own label at the top of a post.
+      // Done as a post is added, before it's drawn. Instagram loads more to fill the gap, so after
+      // a few in a row the rest become thin bars: otherwise it would keep loading without end.
+      const HIDE = __PG_HIDE__;
+      const EXTRA = /^(suggested for you|sponsored|ad)$/i;
+      const hiddenPosts = new Map(); // by author: Instagram removes and re-adds posts as you scroll
+      const tidy = (post, isNew) => {
+        if (post.hasAttribute('data-pg-hide')) return;
+        const like = post.querySelector('svg[aria-label="Like"], svg[aria-label="Unlike"]');
+        const labelled = [...post.querySelectorAll('span, a, div')].some(e => !e.childElementCount
+          && EXTRA.test((e.textContent || '').trim())
+          // Above the Like button only, so a caption or comment saying "ad" doesn't count.
+          && (!like || (e.compareDocumentPosition(like) & Node.DOCUMENT_POSITION_FOLLOWING)));
+        if (!labelled) return;
+        const link = post.querySelector('a[href]');
+        const id = link && link.getAttribute('href');
+        let how = id && hiddenPosts.get(id);
+        if (!isNew && scrollY > 50) {
+          const r = post.getBoundingClientRect();
+          if (r.height > 0 && r.top < innerHeight) return; // never pull a post from under you
+        }
+        if (!how) {
+          let run = 0;
+          for (let p = post.previousElementSibling; p && p.hasAttribute('data-pg-hide'); p = p.previousElementSibling) run++;
+          how = run >= 6 ? 'bar' : 'gone';
+          if (id) hiddenPosts.set(id, how);
+        }
+        post.setAttribute('data-pg-hide', how);
+      };
+      const tidyAdded = (records) => {
+        if (!HIDE || location.pathname !== '/') return;
+        const posts = new Map();
+        for (const rec of records) for (const n of rec.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          const around = n.closest('article');
+          if (around && around !== n) { if (!posts.has(around)) posts.set(around, false); }
+          else if (around) posts.set(n, true);
+          else n.querySelectorAll('article').forEach(a => posts.set(a, true));
+        }
+        posts.forEach((isNew, post) => tidy(post, isNew));
+      };
       const scan = () => {
         try {
           const b = BADGES(), key = b.dms + '/' + b.activity;
-          if (key !== lastBadges) { lastBadges = key; post({ type: 'badges', dms: b.dms, activity: b.activity }); }
+          // Repeated every few seconds even if unchanged: the app only believes a drop to zero
+          // after hearing it more than once.
+          if (key !== lastBadges || Date.now() - lastBadgeAt >= 2000) { lastBadges = key; lastBadgeAt = Date.now(); post({ type: 'badges', dms: b.dms, activity: b.activity }); }
         } catch (_) {}
         applyStyle();
+        if (location.pathname !== lastPath) { lastPath = location.pathname; healthSoon(); }
         // Tag Instagram's own (non-working) Explore search box so the CSS can hide it; a native
         // search bar replaces it.
         const sInp = document.querySelector('input[placeholder="Search"], input[aria-label="Search input"]');
@@ -134,7 +231,8 @@ enum Skin {
           }
         }
         // On your profile: relabel "View archive" to "Share profile" (it opens a native QR sheet).
-        for (const el of document.querySelectorAll('a[href], [role="button"], button')) {
+        // (Only on pages shaped like a profile; checking every button everywhere wastes battery.)
+        if (/^\/[A-Za-z0-9._]+\/?$/.test(location.pathname)) for (const el of document.querySelectorAll('a[href], [role="button"], button')) {
           const t = (el.textContent || '').trim();
           if (t === 'View archive' || t === 'Share profile') {
             el.setAttribute('data-pg-shareprofile', '');
@@ -149,6 +247,7 @@ enum Skin {
         const bottomBar = rect.width > 0 && rect.height > 0 && Math.abs(rect.bottom - innerHeight) < 4;
         // Is anything (a sheet, dialog, banner, toast) drawn on top of Instagram's bar?
         let covered = [...document.querySelectorAll('[role="dialog"]')].some(d => {
+          if (d.closest('[data-pg-note]')) return false; // a note's reply card leaves the tab bar up
           const r = d.getBoundingClientRect();
           return r.width > 0 && r.height > 0 && getComputedStyle(d).visibility !== 'hidden';
         });
@@ -160,6 +259,7 @@ enum Skin {
             return hit && !nav.contains(hit);
           });
         }
+        myProfile = null;
         let profile = null, avatar = null, avatarRect = null;
         // Your profile = the nav link whose path is a single username (works in every language).
         const KNOWN = ['explore', 'reels', 'direct', 'accounts', 'create', 'stories', 'notifications', 'p', 'reel'];
@@ -177,6 +277,7 @@ enum Skin {
             avatarRect = { x: r.left, y: r.top, w: r.width, h: r.height };
           }
         }
+        myProfile = profile;
         report({ type: 'nav', found: true, bottomBar, covered, navHeight: Math.round(rect.height), profile, avatar, avatarRect });
       };
 
@@ -210,7 +311,7 @@ enum Skin {
         if (/^\/direct\/t\//.test(location.pathname)) {
           const link = target.closest('a[href*="/reel"]');
           const m = link && /\/reels?\/([A-Za-z0-9_-]+)/.exec(link.getAttribute('href') || '');
-          if (m) { e.preventDefault(); e.stopImmediatePropagation(); location.assign('/reels/' + m[1] + '/'); return; }
+          if (m) { e.preventDefault(); e.stopImmediatePropagation(); post({ type: 'chatReel', id: m[1] }); return; }
         }
         const button = target.closest('[role="button"], button, a, svg');
         if (!button) return;
@@ -289,14 +390,21 @@ enum Skin {
         }
       }, true);
 
+      // Called by the app for a reel opened from a chat: stay on that reel.
+      window.__pgOneReel = () => {
+        const one = new CSSStyleSheet();
+        one.replaceSync('main[role="main"] > div:first-child { overflow: hidden !important; }');
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, one];
+      };
+
       let pending = false;
       // Double-tap a reel to like it (like the app). Touch events still reach this private world
       // even though the page is told it's a desktop browser. Only likes (never un-likes).
       const isReels = () => /^\/reels?(\/|$)/.test(location.pathname);
       const likeCurrentReel = (x, y) => {
         const svgs = [...document.querySelectorAll('svg[aria-label="Like"]')];
-        const svg = svgs.find(sv => { const r = sv.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 1 && r.width > 0; }) || svgs[0];
-        if (!svg) return; // already liked (its label becomes "Unlike")
+        const svg = svgs.find(sv => { const r = sv.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 1 && r.width > 0; });
+        if (!svg) return; // already liked (its label becomes "Unlike"); never reach for another reel's
         const btn = svg.closest('[role="button"], button, span, div');
         if (btn) btn.click();
         heartPop(x, y);
@@ -320,14 +428,91 @@ enum Skin {
         } else { lastTap = now; lastX = e.clientX; lastY = e.clientY; }
       }, true);
 
+      // Messages inbox: mark the reply card that opens when you tap a note, so the restyle sheet
+      // can enlarge it like the rest of the inbox. Done as the card is added, before it's drawn.
+      let lastNote = false;
+      const noteOpen = () => !!document.querySelector('[data-pg-note]');
+      const markNotes = () => {
+        if (!lastNote && !/^\/direct\/inbox\/?$/.test(location.pathname)) return;
+        for (const box of document.querySelectorAll('[role="dialog"] [role="textbox"]')) {
+          const card = box.closest('[role="dialog"]');
+          if (card.closest('[data-pg-note], [role="navigation"]')) continue;
+          for (let el = card, i = 0; el && el !== document.body && i < 6; el = el.parentElement, i++) {
+            if (getComputedStyle(el).position !== 'fixed') continue;
+            if (el.getBoundingClientRect().width < 600) el.setAttribute('data-pg-note', '');
+            break;
+          }
+        }
+        const open = noteOpen();
+        if (open !== lastNote) { lastNote = open; post({ type: 'note', open }); }
+      };
+      // Instagram closes that card whenever the page scrolls or resizes, which is exactly what the
+      // keyboard appearing does. While a card is open those events stop here. (The app also holds
+      // the page still, so nothing really moves.)
+      const holdStill = (e) => {
+        if (noteOpen() && (e.target === document || e.target === window || e.target === window.visualViewport)) e.stopImmediatePropagation();
+      };
+      for (const type of ['scroll', 'resize']) {
+        addEventListener(type, holdStill, true);
+        if (window.visualViewport) visualViewport.addEventListener(type, holdStill, true);
+      }
+
+      // Tapping outside the card closes it. Swallow the rest of that tap, so it doesn't also open
+      // (and mark as read) whichever chat happens to be underneath.
+      let closingTap = false;
+      const onList = (e) => e.target instanceof Element && !!e.target.closest('main [role="navigation"]');
+      addEventListener('pointerdown', (e) => { closingTap = noteOpen() && onList(e); }, true);
+      addEventListener('click', (e) => {
+        if (!closingTap) return;
+        closingTap = false;
+        if (onList(e)) { e.preventDefault(); e.stopImmediatePropagation(); }
+      }, true);
+
+      // Coming back to Home after another tab, Instagram re-measures its list and moves the page.
+      // Remember the post on screen when the page was hidden, and hold it there while that settles.
+      const authorOf = (post) => { const l = post.querySelector('a[href]'); return l ? l.getAttribute('href') : ''; };
+      const captionOf = (post) => (post.textContent || '').replace(/[\d,.]+/g, '').slice(0, 80);
+      let place = null, holding = 0;
+      const letGo = () => { holding = 0; };
+      for (const type of ['touchstart', 'pointerdown', 'wheel']) addEventListener(type, letGo, { capture: true, passive: true });
+      document.addEventListener('visibilitychange', () => {
+        letGo();
+        if (location.pathname !== '/') { place = null; return; }
+        if (document.hidden) {
+          const post = scrollY > 50 && [...document.querySelectorAll('article')].find(a => {
+            const r = a.getBoundingClientRect(); return r.height > 50 && r.bottom > 80;
+          });
+          place = post ? { post, author: authorOf(post), caption: captionOf(post), top: post.getBoundingClientRect().top } : null;
+          return;
+        }
+        if (!place) return;
+        const mine = holding = Date.now(), was = place;
+        const hold = () => {
+          if (holding !== mine || Date.now() - mine > 2500 || location.pathname !== '/') return;
+          // Instagram may have rebuilt the post, so look it up again if the old one is gone.
+          if (!was.post.isConnected) was.post = [...document.querySelectorAll('article')]
+            .find(a => authorOf(a) === was.author && captionOf(a) === was.caption) || was.post;
+          if (was.post.isConnected) {
+            const off = was.post.getBoundingClientRect().top - was.top;
+            if (Math.abs(off) > 1) scrollBy({ top: off, behavior: 'instant' });
+          }
+          requestAnimationFrame(hold);
+        };
+        hold();
+      });
+
       const start = () => {
         scan();
+        markNotes();
+        if (HIDE && location.pathname === '/') document.querySelectorAll('article').forEach(a => tidy(a, false));
         // At most four checks a second, however busy the page is.
-        new MutationObserver(() => {
+        new MutationObserver((records) => {
+          tidyAdded(records);
+          markNotes();
           if (!pending) { pending = true; setTimeout(() => { pending = false; scan(); }, 250); }
         }).observe(document.documentElement, { childList: true, subtree: true });
         addEventListener('resize', scan);
-        setInterval(scan, 1000);
+        setInterval(scan, 4000); // a safety net; page changes trigger a check straight away
       };
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
       else start();
@@ -376,6 +561,7 @@ final class SkinTabBar: UIView {
             if tab == .home {
                 // Long-press Home = briefly show Instagram's own bar, to tap its "+" (new post).
                 button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(longPressedHome(_:))))
+                button.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Create") { [weak self] _ in self?.onCreate?(); return true }]
             }
             buttons[tab] = button
             stack.addArrangedSubview(button)
@@ -415,6 +601,9 @@ final class SkinTabBar: UIView {
 
     func select(_ tab: Skin.Tab) {
         selected = tab
+        for (key, button) in buttons {
+            if key == tab { button.accessibilityTraits.insert(.selected) } else { button.accessibilityTraits.remove(.selected) }
+        }
         refresh()
     }
 
@@ -428,6 +617,7 @@ final class SkinTabBar: UIView {
     /// Red unread count on the Messages tab, like the app.
     func setMessagesBadge(_ count: Int) {
         guard let button = buttons[.messages] else { return }
+        button.accessibilityValue = count > 0 ? "\(count) unread" : nil
         let tag = 9_001
         var label = button.viewWithTag(tag) as? UILabel
         if count <= 0 { label?.removeFromSuperview(); return }

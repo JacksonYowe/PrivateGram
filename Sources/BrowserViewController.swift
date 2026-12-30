@@ -18,6 +18,26 @@ final class BrowserViewController: UIViewController {
     private var lastNavSeen = Date.distantPast
     private var revealWork: DispatchWorkItem?
     private var avatarKey: String?
+    /// "+" on Home: story, reel with music, or post.
+    private let createButton = UIButton(type: .system)
+    /// The chat a reel was opened from. While set, that one reel plays and Back returns to the chat.
+    private var chatReelReturn: String?
+    private var navHideWork: DispatchWorkItem?
+    private var bannerWork: DispatchWorkItem?
+    /// Unread counts that arrived before sign-in was recognised.
+    private var pendingBadges: (dms: Int?, activity: Bool?)?
+    /// Recent loads of the Following feed, to notice Instagram bouncing it in a loop.
+    private var followingLoads: [Date] = []
+    private var followingBroken = false
+    private let offlineBanner = UILabel()
+    private typealias Badges = (dms: Int?, activity: Bool?)
+    /// Home, set aside with its feed and scroll position while you're on another tab.
+    private var parkedHome: (webView: WKWebView, badges: Badges?, at: Date)?
+    private var latestBadges: Badges?
+    /// What Home said before it was set aside. Old news, so it's ignored until it changes.
+    private var staleBadges: Badges?
+    /// A note's reply card is open in the Messages inbox (see `scrollViewDidScroll`).
+    private var noteOpen = false
     private let errorView = UILabel()
     private let tabBar = SkinTabBar()
     /// The app's back arrow in an open chat (the website has none on a phone-sized screen).
@@ -28,12 +48,26 @@ final class BrowserViewController: UIViewController {
     private let searchResults = UITableView()
     private var searchRows: [SearchRow] = []
     private var searchWork: DispatchWorkItem?
+    /// Goes up whenever the search moves on, so late answers to an old search are ignored.
+    private var searchToken = 0
+    /// "All" (profiles, plus posts for the words you typed) or "Profiles" (accounts only).
+    private let searchScope = UISegmentedControl(items: ["All", "Profiles"])
+    private let searchScopeBar = UIView()
+    private static let profilesOnlyKey = "searchProfilesOnly"
+    private var profilesOnly: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.profilesOnlyKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.profilesOnlyKey) }
+    }
     private let avatarCache = NSCache<NSURL, UIImage>()
     private static let imageSession: URLSession = {
         let c = URLSessionConfiguration.ephemeral; c.httpCookieStorage = nil; c.httpShouldSetCookies = false
         return URLSession(configuration: c)
     }()
-    struct SearchRow { var username = ""; var title = ""; var subtitle = ""; var avatar: URL?; var verified = false; var isQuery = false }
+    struct SearchRow {
+        enum Kind { case user, posts, openUsername, message }
+        var kind = Kind.user
+        var username = ""; var title = ""; var subtitle = ""; var avatar: URL?; var verified = false
+    }
     private var webBottomToTabBar: NSLayoutConstraint!
     private var webBottomToSafeArea: NSLayoutConstraint!
     private var urlObservation: NSKeyValueObservation?
@@ -57,7 +91,7 @@ final class BrowserViewController: UIViewController {
 
         tabBar.isHidden = true
         tabBar.onSelect = { [weak self] tab in self?.tabSelected(tab) }
-        tabBar.onCreate = { [weak self] in self?.revealInstagramBar() }
+        tabBar.onCreate = { [weak self] in self?.showCreateMenu() }
         tabBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tabBar)
         NSLayoutConstraint.activate([
@@ -86,21 +120,47 @@ final class BrowserViewController: UIViewController {
             searchBar.heightAnchor.constraint(equalToConstant: 50),
         ])
 
+        searchScope.selectedSegmentIndex = profilesOnly ? 1 : 0
+        searchScope.overrideUserInterfaceStyle = .dark
+        searchScope.accessibilityLabel = "Search for"
+        searchScope.addTarget(self, action: #selector(searchScopeChanged), for: .valueChanged)
+        searchScope.translatesAutoresizingMaskIntoConstraints = false
+        searchScopeBar.backgroundColor = .black
+        searchScopeBar.isHidden = true
+        searchScopeBar.translatesAutoresizingMaskIntoConstraints = false
+        searchScopeBar.addSubview(searchScope)
+        view.addSubview(searchScopeBar)
+        NSLayoutConstraint.activate([
+            searchScopeBar.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
+            searchScopeBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            searchScopeBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            searchScopeBar.heightAnchor.constraint(equalToConstant: 48),
+            searchScope.leadingAnchor.constraint(equalTo: searchScopeBar.leadingAnchor, constant: 16),
+            searchScope.trailingAnchor.constraint(equalTo: searchScopeBar.trailingAnchor, constant: -16),
+            searchScope.centerYAnchor.constraint(equalTo: searchScopeBar.centerYAnchor),
+            searchScope.heightAnchor.constraint(equalToConstant: 34),
+        ])
+
         searchResults.dataSource = self
         searchResults.delegate = self
         searchResults.backgroundColor = .black
         searchResults.separatorColor = UIColor.white.withAlphaComponent(0.1)
-        searchResults.rowHeight = 56
+        searchResults.rowHeight = 64
         searchResults.keyboardDismissMode = .onDrag
         searchResults.isHidden = true
         searchResults.translatesAutoresizingMaskIntoConstraints = false
         searchResults.register(UITableViewCell.self, forCellReuseIdentifier: "hit")
         view.addSubview(searchResults)
+        // The list stops above whichever is higher, the tab bar or the keyboard.
+        let fillDown = searchResults.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        fillDown.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            searchResults.topAnchor.constraint(equalTo: searchBar.bottomAnchor),
+            searchResults.topAnchor.constraint(equalTo: searchScopeBar.bottomAnchor),
             searchResults.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             searchResults.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            searchResults.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            fillDown,
+            searchResults.bottomAnchor.constraint(lessThanOrEqualTo: tabBar.topAnchor),
+            searchResults.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor),
         ])
         installWebView()
 
@@ -118,6 +178,32 @@ final class BrowserViewController: UIViewController {
             chatBackButton.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 38),
             chatBackButton.widthAnchor.constraint(equalToConstant: 44),
             chatBackButton.heightAnchor.constraint(equalToConstant: 44),
+        ])
+        createButton.setImage(UIImage(systemName: "plus.app", withConfiguration:
+            UIImage.SymbolConfiguration(pointSize: 23, weight: .regular)), for: .normal)
+        createButton.tintColor = .white
+        createButton.accessibilityLabel = "Create"
+        createButton.isHidden = true
+        createButton.addAction(UIAction { [weak self] _ in self?.showCreateMenu() }, for: .touchUpInside)
+        createButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(createButton)
+        offlineBanner.font = .preferredFont(forTextStyle: .subheadline)
+        offlineBanner.textAlignment = .center
+        offlineBanner.adjustsFontSizeToFitWidth = true
+        offlineBanner.textColor = .white
+        offlineBanner.backgroundColor = UIColor(white: 0.2, alpha: 1)
+        offlineBanner.isHidden = true
+        offlineBanner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(offlineBanner)
+        NSLayoutConstraint.activate([
+            createButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -48),
+            createButton.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 30),
+            createButton.widthAnchor.constraint(equalToConstant: 44),
+            createButton.heightAnchor.constraint(equalToConstant: 44),
+            offlineBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            offlineBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            offlineBanner.bottomAnchor.constraint(equalTo: tabBar.topAnchor),
+            offlineBanner.heightAnchor.constraint(equalToConstant: 36),
         ])
         // Swipe in from the left edge to leave a chat (also when there's no page to go back to).
         let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwipe(_:)))
@@ -152,8 +238,22 @@ final class BrowserViewController: UIViewController {
     /// Builds a fresh web view. Also used after "erase everything", so no page, history or
     /// in-memory state from the old session survives.
     private func installWebView() {
-        tearDownWebView()
+        dropParkedHome()
+        if let old = webView { discard(old) }
+        attach(makeWebView())
+        tabBar.isHidden = true
+        signedInWithNativeNav = false
+    }
 
+    private func addScripts(to controller: WKUserContentController) {
+        controller.addUserScript(
+            WKUserScript(source: Privacy.pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        controller.addUserScript(UploadViewController.videoFix) // the plain Post flow needs it too
+        controller.addUserScript(
+            WKUserScript(source: Skin.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Skin.world))
+    }
+
+    private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Privacy.dataStoreID)
         config.allowsInlineMediaPlayback = true
@@ -162,10 +262,7 @@ final class BrowserViewController: UIViewController {
         config.preferences.isFraudulentWebsiteWarningEnabled = false // don't send URL hashes to Safe Browsing
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.defaultWebpagePreferences.preferredContentMode = .mobile
-        config.userContentController.addUserScript(
-            WKUserScript(source: Privacy.pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        config.userContentController.addUserScript(
-            WKUserScript(source: Skin.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Skin.world))
+        addScripts(to: config.userContentController)
         config.userContentController.add(WeakMessageHandler(self), contentWorld: Skin.world, name: Skin.messageName)
         #if DEBUG
         // Dev-only (launch with -pgLogMQ): remember which media queries the page asks.
@@ -178,7 +275,6 @@ final class BrowserViewController: UIViewController {
         #endif
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        self.webView = webView
         webView.customUserAgent = Privacy.userAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -195,6 +291,16 @@ final class BrowserViewController: UIViewController {
         webView.scrollView.refreshControl = refresh
 
         webView.translatesAutoresizingMaskIntoConstraints = false
+        return webView
+    }
+
+    /// Puts a web view on screen as the current one.
+    private func attach(_ webView: WKWebView) {
+        self.webView = webView
+        noteOpen = false
+        latestBadges = nil
+        staleBadges = nil
+        webView.scrollView.delegate = self
         view.insertSubview(webView, belowSubview: tabBar)
 
         // When the native bar is up, the web view runs underneath it by exactly the height of
@@ -202,22 +308,24 @@ final class BrowserViewController: UIViewController {
         // never modified.
         webBottomToTabBar = webView.bottomAnchor.constraint(equalTo: tabBar.topAnchor)
         webBottomToSafeArea = webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+        webBottomToTabBar.constant = webNavHeight
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webBottomToSafeArea,
+            tabBar.isHidden ? webBottomToSafeArea : webBottomToTabBar,
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-        tabBar.isHidden = true
-        signedInWithNativeNav = false
 
         // Instagram is a single-page app; this fires on every in-page navigation too.
         urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.revealWebNav = false
+                self.noteOpen = false
                 // Only Instagram's own pages get the native bar (the bar reports come from them).
                 if !Privacy.host(self.webView.url?.host, isWithin: "instagram.com") { self.signedInWithNativeNav = false }
+                // Home was opened some other way, so the one set aside is no longer needed.
+                if self.webView.url != nil, self.currentPath == "/" { self.dropParkedHome() }
                 self.updateChrome()
             }
         }
@@ -229,16 +337,65 @@ final class BrowserViewController: UIViewController {
         errorView.isHidden = false
     }
 
-    /// Stops and removes the current web view so nothing it runs can touch storage any more.
-    private func tearDownWebView() {
-        guard let old = webView else { return }
-        urlObservation = nil
+    /// Stops and removes a web view so nothing it runs can touch storage any more.
+    private func discard(_ old: WKWebView) {
+        if old === webView { urlObservation = nil }
         old.navigationDelegate = nil
         old.uiDelegate = nil
+        old.scrollView.delegate = nil
         old.stopLoading()
         old.configuration.userContentController.removeAllUserScripts()
         old.configuration.userContentController.removeAllScriptMessageHandlers()
         old.removeFromSuperview()
+    }
+
+    // MARK: - Keeping your place on Home
+
+    /// Loading another tab in the same web view would lose the feed, so Home is taken off screen
+    /// as it is (paused) and the other tab gets a web view of its own. Never more than these two.
+    private func parkHome() {
+        guard tabBar.selected == .home, signedInWithNativeNav, !webView.isLoading, rulesState == .ready else { return }
+        dropParkedHome()
+        let home: WKWebView = webView
+        urlObservation = nil
+        home.setAllMediaPlaybackSuspended(true)
+        home.scrollView.delegate = nil
+        home.scrollView.setContentOffset(home.scrollView.contentOffset, animated: false) // stop any glide
+        home.removeFromSuperview()
+        let badges = latestBadges
+        attach(makeWebView())
+        parkedHome = (home, badges, Date())
+    }
+
+    /// False if there's nothing worth going back to: after half an hour a new feed is more use.
+    private func returnHome() -> Bool {
+        guard let parked = parkedHome else { return false }
+        guard parked.at.timeIntervalSinceNow > -30 * 60, isFollowing(parked.webView) == (homeURL != Self.home) else {
+            dropParkedHome()
+            return false
+        }
+        parkedHome = nil
+        discard(webView)
+        navHideWork?.cancel()
+        attach(parked.webView)
+        latestBadges = parked.badges
+        staleBadges = parked.badges
+        parked.webView.setAllMediaPlaybackSuspended(false)
+        errorView.isHidden = true
+        signedInWithNativeNav = true
+        updateChrome()
+        return true
+    }
+
+    private func dropParkedHome() {
+        guard let parked = parkedHome else { return }
+        parkedHome = nil
+        discard(parked.webView)
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        dropParkedHome()
     }
 
     // MARK: - Shields gate
@@ -251,8 +408,14 @@ final class BrowserViewController: UIViewController {
             ruleList = await Privacy.compileRules()
             rulesState = ruleList == nil ? .failed : .ready
             applyShields()
-            safeLoad(pendingLoad ?? Self.home)
+            safeLoad(pendingLoad ?? homeURL)
         }
+    }
+
+    /// Home, or the Following feed if that's switched on in the Privacy panel.
+    private var homeURL: URL {
+        let following = UserDefaults.standard.bool(forKey: "followingOnly") && !followingBroken
+        return following ? URL(string: "https://www.instagram.com/?variant=following")! : Self.home
     }
 
     /// Every load goes through here, so nothing can reach the network before the rules apply.
@@ -619,6 +782,12 @@ final class BrowserViewController: UIViewController {
     /// Back to the Messages list: step back if that's where you came from, otherwise open it.
     @objc private func leaveChat() {
         UISelectionFeedbackGenerator().selectionChanged()
+        if let chat = chatReelReturn, Skin.isReels(currentPath) {
+            chatReelReturn = nil
+            if let item = webView.backForwardList.backList.last(where: { Skin.path($0.url.path, isIn: chat) }) { webView.go(to: item) }
+            else if let url = URL(string: chat, relativeTo: Self.home)?.absoluteURL { safeLoad(url) }
+            return
+        }
         if let back = webView.backForwardList.backItem, Skin.path(back.url.path, isIn: "/direct/inbox") {
             webView.goBack()
         } else {
@@ -634,14 +803,19 @@ final class BrowserViewController: UIViewController {
     private var onSearchScreen: Bool { Skin.path(currentPath, isIn: "/explore") }
 
     private func updateChrome() {
-        chatBackButton.isHidden = !inChat
-        if inChat { view.bringSubviewToFront(chatBackButton) }
+        let chatReel = chatReelReturn != nil && Skin.isReels(currentPath)
+        chatBackButton.isHidden = !(inChat || chatReel)
+        chatBackButton.accessibilityLabel = chatReel ? "Back to chat" : "Back to Messages"
+        if !chatBackButton.isHidden { view.bringSubviewToFront(chatBackButton) }
+        createButton.isHidden = !(signedInWithNativeNav && !revealWebNav && currentPath == "/")
         if onSearchScreen != !searchBar.isHidden {
             searchBar.isHidden = !onSearchScreen
             if !searchBar.isHidden { view.bringSubviewToFront(searchBar) }
-            else { searchBar.resignFirstResponder(); hideSearchResults() }
+            else { searchBar.resignFirstResponder(); searchBar.setShowsCancelButton(false, animated: false); hideSearchResults() }
         }
-        if onSearchScreen, !searchBar.isFirstResponder {
+        updateScopeBar()
+        // (Leave what you typed alone while the results list is up, even with the keyboard away.)
+        if onSearchScreen, !searchBar.isFirstResponder, searchResults.isHidden {
             // Show the current query on a results page; empty on the Explore grid.
             searchBar.text = URLComponents(url: webView.url ?? Self.home, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "q" })?.value?.removingPercentEncoding
@@ -669,10 +843,13 @@ final class BrowserViewController: UIViewController {
     }
 
     private func tabSelected(_ tab: Skin.Tab) {
+        if !searchResults.isHidden || searchBar.isFirstResponder { endSearch() }
         // Tapping the tab you're already on scrolls to the top; tapping again at the top refreshes,
         // like the real app.
         if tab == tabBar.selected, Skin.tab(for: currentPath, profilePath: profilePath) == tab {
             let scroll = webView.scrollView
+            // The feed switch in the Privacy panel has changed since this page loaded.
+            if tab == .home, showsFollowing != (homeURL != Self.home) { safeLoad(homeURL); return }
             if scroll.contentOffset.y > 1 {
                 scroll.setContentOffset(CGPoint(x: 0, y: -scroll.adjustedContentInset.top), animated: true)
                 return
@@ -681,11 +858,64 @@ final class BrowserViewController: UIViewController {
         }
         // Your profile link isn't known yet (it's learned from the page within a second).
         if tab == .profile && profilePath == nil { return }
+        chatReelReturn = nil
+        if tab == .home {
+            // From a post or profile opened off the feed, step back to the feed as you left it.
+            if tabBar.selected == .home, let feed = webView.backForwardList.backList.last(where: { $0.url == homeURL }) {
+                webView.go(to: feed)
+                return
+            }
+            tabBar.select(tab)
+            if !returnHome() { safeLoad(homeURL) }
+            return
+        }
+        parkHome()
         tabBar.select(tab)
         // A plain navigation, the same as typing the address: no scripted clicks for Instagram
         // to notice.
         let href = Skin.fallbackPath(for: tab, profilePath: profilePath)
         if let url = URL(string: href, relativeTo: Self.home)?.absoluteURL { safeLoad(url) }
+    }
+
+    private var showsFollowing: Bool { isFollowing(webView) }
+    private func isFollowing(_ webView: WKWebView) -> Bool { webView.url?.query?.contains("variant=following") == true }
+
+    // MARK: - Create
+
+    private func showCreateMenu() {
+        guard presentedViewController == nil else { return }
+        let menu = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        if #available(iOS 18.4, *) { // the app can hand Instagram a finished file from here on
+            menu.addAction(UIAlertAction(title: "Photo story", style: .default) { [weak self] _ in self?.make(.story) })
+            menu.addAction(UIAlertAction(title: "Reel with music", style: .default) { [weak self] _ in self?.make(.reel) })
+        }
+        menu.addAction(UIAlertAction(title: "Post (tap Instagram\u{2019}s + below)", style: .default) { [weak self] _ in self?.revealInstagramBar() })
+        menu.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        menu.popoverPresentationController?.sourceView = createButton
+        present(menu, animated: true)
+    }
+
+    /// Make something in the app, then open Instagram's own upload page with it ready to pick.
+    private func make(_ kind: UploadViewController.Kind) {
+        webView.setAllMediaPlaybackSuspended(true)
+        let done: (URL) -> Void = { [weak self] file in
+            guard let self else { return }
+            let upload = UploadViewController(kind: kind, media: file, rules: ruleList)
+            upload.onClose = { [weak self] in self?.webView.setAllMediaPlaybackSuspended(false) }
+            dismiss(animated: true) { [weak self] in self?.present(upload, animated: true) }
+        }
+        let cancel: () -> Void = { [weak self] in
+            self?.dismiss(animated: true)
+            self?.webView.setAllMediaPlaybackSuspended(false)
+        }
+        let maker: UIViewController
+        switch kind {
+        case .story: maker = UIHostingController(rootView: StoryComposerView(onDone: done, onCancel: cancel))
+        case .reel: maker = UIHostingController(rootView: ReelMakerView(onDone: done, onCancel: cancel))
+        }
+        maker.modalPresentationStyle = .fullScreen
+        maker.overrideUserInterfaceStyle = .dark
+        present(maker, animated: true)
     }
 
     /// Long-press Home: the native bar steps aside for a few seconds so you can tap Instagram's
@@ -706,13 +936,33 @@ final class BrowserViewController: UIViewController {
         guard let msg = body as? [String: Any] else { return }
         if msg["type"] as? String == "share" { presentShareSheet(msg); return }
         if msg["type"] as? String == "shareProfile" { presentProfileShare(); return }
+        if msg["type"] as? String == "note" { noteOpen = msg["open"] as? Bool ?? false; return }
+        if msg["type"] as? String == "chatReel" {
+            guard let id = msg["id"] as? String, id.range(of: #"^[A-Za-z0-9_-]{5,64}$"#, options: .regularExpression) != nil,
+                  inChat, let url = URL(string: "https://www.instagram.com/reels/\(id)/") else { return }
+            chatReelReturn = currentPath
+            safeLoad(url)
+            return
+        }
+        if msg["type"] as? String == "health" {
+            guard let checks = msg["checks"] as? [String: Bool] else { return }
+            noteHealth(checks)
+            return
+        }
         if msg["type"] as? String == "badges" {
             let dms = ((msg["dms"] as? Int) ?? (msg["dms"] as? Double).map(Int.init)).map { max(0, min($0, 999)) }
             let activity = msg["activity"] as? Bool
-            if let dms { tabBar.setMessagesBadge(dms) }
+            if let stale = staleBadges {
+                if stale == (dms, activity) { return }
+                staleBadges = nil
+            }
+            latestBadges = (dms, activity)
             if signedInWithNativeNav {
                 Alerts.shared.requestPermissionIfNeeded()
                 Alerts.shared.update(dms: dms, activity: activity, currentPath: currentPath)
+                tabBar.setMessagesBadge(Alerts.shared.enabled ? Alerts.shared.unreadMessages : (dms ?? 0))
+            } else {
+                pendingBadges = (dms, activity) // the page won't repeat an unchanged count
             }
             return
         }
@@ -728,6 +978,7 @@ final class BrowserViewController: UIViewController {
         // Instagram slides/redraws that bar while you scroll, which must not make ours jump away
         // (that's what let Instagram's own bar show through). Step aside only for a real sheet or
         // dialog, or if the bar has been gone for over a second (a page without one).
+        if found { navHideWork?.cancel(); navHideWork = nil }
         if found && !covered {
             lastNavSeen = Date()
             if bottomBar, height > 20, height < 100 { webNavHeight = height }
@@ -737,12 +988,20 @@ final class BrowserViewController: UIViewController {
         } else if !Skin.path(currentPath, isIn: "/direct/inbox") {
             // (The Messages inbox is laid out desktop-style with no bottom bar of Instagram's
             // own, but keeps the native one.)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                guard let self, Date().timeIntervalSince(lastNavSeen) > 1.1,
-                      !Skin.path(currentPath, isIn: "/direct/inbox") else { return }
+            navHideWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !Skin.path(currentPath, isIn: "/direct/inbox") else { return }
                 signedInWithNativeNav = false
                 updateChrome()
             }
+            navHideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+        }
+        if signedInWithNativeNav, let waiting = pendingBadges {
+            pendingBadges = nil
+            Alerts.shared.requestPermissionIfNeeded()
+            Alerts.shared.update(dms: waiting.dms, activity: waiting.activity, currentPath: currentPath)
+            tabBar.setMessagesBadge(Alerts.shared.enabled ? Alerts.shared.unreadMessages : (waiting.dms ?? 0))
         }
         if let profile = msg["profile"] as? String,
            profile.range(of: #"^/[A-Za-z0-9._]{1,30}/?$"#, options: .regularExpression) != nil {
@@ -758,6 +1017,22 @@ final class BrowserViewController: UIViewController {
             captureAvatar(snap, key: key, retries: 2)
         }
         updateChrome()
+    }
+
+    private func noteHealth(_ checks: [String: Bool]) {
+        guard let first = Health.record(checks).first else { return }
+        showBanner("Not working: \(first). Shake for details.", seconds: 6)
+    }
+
+    private func showBanner(_ text: String, seconds: Double = 3) {
+        offlineBanner.text = text
+        offlineBanner.isHidden = false
+        view.bringSubviewToFront(offlineBanner)
+        UIAccessibility.post(notification: .announcement, argument: text)
+        bannerWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.offlineBanner.isHidden = true }
+        bannerWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     /// The iPhone share sheet for a post or reel (the "More" button in Instagram's share screen).
@@ -800,6 +1075,7 @@ final class BrowserViewController: UIViewController {
             onShieldsChange: { [weak self] enabled in
                 guard let self else { return }
                 Privacy.shieldsEnabled = enabled
+                dropParkedHome()
                 if enabled && rulesState == .failed {
                     // Never leave an unprotected page running while protection retries.
                     webView.stopLoading()
@@ -810,6 +1086,19 @@ final class BrowserViewController: UIViewController {
                 applyShields()
                 if webView.url == nil || webView.url?.absoluteString == "about:blank" { safeLoad(Self.home) }
                 else { webView.reload() }
+            },
+            onFeedChange: { [weak self] in
+                guard let self else { return }
+                followingBroken = false
+                if currentPath == "/", showsFollowing != (homeURL != Self.home) { safeLoad(homeURL) }
+            },
+            onHideChange: { [weak self] in
+                guard let self else { return }
+                let controller = webView.configuration.userContentController
+                controller.removeAllUserScripts()
+                addScripts(to: controller)
+                dropParkedHome()
+                if currentPath == "/" { webView.reload() }
             },
             onClearCache: { [weak self] done in
                 guard let self else { return }
@@ -921,21 +1210,50 @@ extension BrowserViewController: WKNavigationDelegate {
         }
     }
 
+    /// True for the page on screen. One that moves or crashes while set aside isn't worth keeping.
+    private func isCurrent(_ webView: WKWebView) -> Bool {
+        if webView === self.webView { return true }
+        if webView === parkedHome?.webView { dropParkedHome() }
+        return false
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard isCurrent(webView) else { return }
         errorView.isHidden = true
+        offlineBanner.isHidden = true
+        // If Instagram ever stops supporting the Following address and keeps reloading it, use Home.
+        if showsFollowing {
+            followingLoads = followingLoads.filter { $0.timeIntervalSinceNow > -10 } + [Date()]
+            if followingLoads.count >= 4 { followingBroken = true; followingLoads = []; safeLoad(Self.home) }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard isCurrent(webView) else { return }
+        // A reel opened from a chat doesn't scroll on to the next one.
+        if chatReelReturn != nil, Skin.isReels(currentPath) {
+            webView.evaluateJavaScript("window.__pgOneReel && window.__pgOneReel()", in: nil, in: Skin.world) { _ in }
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         #if DEBUG
         print("[pg] provisional fail:", error)
         #endif
+        guard isCurrent(webView) else { return }
         let code = (error as NSError).code
         if code == NSURLErrorCancelled || code == 102 /* frame load interrupted by policy */ { return }
-        if !webView.canGoBack { showError("Can't reach Instagram.\nPull down to try again.") }
+        // A tab that never opened: go back to Home, which is still there.
+        if webView.backForwardList.currentItem == nil, returnHome() { showBanner("Can't reach Instagram"); return }
+        if !webView.canGoBack { showError("Can't reach Instagram.\nPull down to try again."); return }
+        // The old page is still up, so put the highlight back and say why nothing changed.
+        updateChrome()
+        showBanner("Can't reach Instagram")
     }
 
     /// Reload after a web-content crash, but give up after 3 crashes in a minute instead of looping.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard isCurrent(webView) else { return }
         let now = Date()
         recentCrashes = recentCrashes.filter { now.timeIntervalSince($0) < 60 } + [now]
         if recentCrashes.count <= 3 {
@@ -953,17 +1271,20 @@ extension BrowserViewController: WKUIDelegate {
     /// "Open in new tab" links: keep Instagram in this view, send everything else out.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = action.request.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+        if webView === self.webView, let url = action.request.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
             if isInAppPage(url) { safeLoad(url) } else { openOutside(url) }
         }
         return nil
     }
 
-    /// Camera/microphone access from the web page is always refused.
+    /// The camera is always refused. The microphone can be asked for only by Instagram's own page in
+    /// an open chat (voice messages), and iOS asks you before anything is recorded.
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(.deny)
+        let voiceMessage = webView === self.webView && type == .microphone && frame.isMainFrame && inChat
+            && Privacy.host(origin.host, isWithin: "instagram.com")
+        decisionHandler(voiceMessage ? .prompt : .deny)
     }
 
     /// Motion/orientation sensors are refused too (they can be used to fingerprint a device).
@@ -976,13 +1297,13 @@ extension BrowserViewController: WKUIDelegate {
     /// and always say where they came from.
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async {
-        guard frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return }
+        guard webView === self.webView, frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return }
         _ = await present(alert: message, from: frame.securityOrigin.host, confirm: false)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async -> Bool {
-        guard frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return false }
+        guard webView === self.webView, frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return false }
         return await present(alert: message, from: frame.securityOrigin.host, confirm: true)
     }
 
@@ -1005,7 +1326,7 @@ extension BrowserViewController: WKUIDelegate {
 
 extension BrowserViewController: WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
+        guard message.webView === webView, message.frameInfo.isMainFrame,
               Privacy.host(message.frameInfo.securityOrigin.host, isWithin: "instagram.com") else { return }
         handleSkinMessage(message.body)
     }
@@ -1047,31 +1368,72 @@ private extension UIImage {
 extension BrowserViewController: UISearchBarDelegate {
     func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
         searchBar.setShowsCancelButton(true, animated: true)
+        updateScopeBar()
+        // Tapping back into an earlier search brings its suggestions back.
+        if searchResults.isHidden { self.searchBar(searchBar, textDidChange: searchBar.text ?? "") }
+    }
+
+    func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
+        updateScopeBar()
+        // iOS greys out Cancel once the keyboard is gone; keep it working while results show.
+        DispatchQueue.main.async { [weak self] in self?.enableCancelButton(in: searchBar) }
+    }
+
+    private func enableCancelButton(in view: UIView) {
+        for sub in view.subviews where sub !== searchBar.searchTextField {
+            if let button = sub as? UIButton { button.isEnabled = true }
+            enableCancelButton(in: sub)
+        }
     }
 
     func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
-        searchBar.setShowsCancelButton(false, animated: true)
-        searchBar.text = nil
-        searchBar.resignFirstResponder()
-        hideSearchResults()
+        endSearch()
         if Skin.path(currentPath, isIn: "/explore/search") {
             safeLoad(URL(string: "https://www.instagram.com/explore/")!)
         }
     }
 
-    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+    /// Puts search away: no text, no keyboard, no list.
+    private func endSearch() {
+        searchBar.setShowsCancelButton(false, animated: true)
+        searchBar.text = nil
+        hideSearchResults()
         searchBar.resignFirstResponder()
-        loadKeywordResults((searchBar.text ?? ""))
+        updateScopeBar()
     }
 
-    /// Typing: debounce, then ask Instagram for matching accounts and list them live.
+    /// The Search key: posts for the words you typed, or in Profiles mode a wider profile search.
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+        let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if profilesOnly {
+            guard !query.isEmpty else { return }
+            startProfileSearch(query, wide: true, delay: 0)
+            searchBar.resignFirstResponder()
+        } else {
+            searchBar.resignFirstResponder()
+            loadKeywordResults(query)
+        }
+    }
+
+    /// Typing: wait for a pause, then ask Instagram for matching accounts and list them live.
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        searchWork?.cancel()
         guard !query.isEmpty else { hideSearchResults(); return }
-        let work = DispatchWorkItem { [weak self] in self?.fetchAccounts(query) }
-        searchWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+        startProfileSearch(query, wide: false, delay: 0.35)
+    }
+
+    @objc private func searchScopeChanged() {
+        profilesOnly = searchScope.selectedSegmentIndex == 1
+        UISelectionFeedbackGenerator().selectionChanged()
+        let query = (searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty { startProfileSearch(query, wide: false, delay: 0) }
+    }
+
+    /// The All / Profiles switch shows while you're searching, and leaves Explore alone otherwise.
+    private func updateScopeBar() {
+        let show = !searchBar.isHidden && (searchBar.isFirstResponder || !searchResults.isHidden)
+        searchScopeBar.isHidden = !show
+        if show { view.bringSubviewToFront(searchScopeBar) }
     }
 
     private func loadKeywordResults(_ text: String) {
@@ -1085,97 +1447,187 @@ extension BrowserViewController: UISearchBarDelegate {
     }
 
     private func hideSearchResults() {
+        searchWork?.cancel()
+        searchToken += 1
         searchRows = []
         searchResults.isHidden = true
+        updateScopeBar()
     }
 
-    /// Queries Instagram's own account-search endpoint from the logged-in page (cookies + app id).
-    private func fetchAccounts(_ query: String) {
-        guard let enc = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return }
-        // Body of an async function; `q` arrives via the arguments dictionary below.
-        let js = #"""
+    private func startProfileSearch(_ query: String, wide: Bool, delay: TimeInterval) {
+        searchWork?.cancel()
+        searchToken += 1
+        let token = searchToken
+        let work = DispatchWorkItem { [weak self] in self?.fetchAccounts(query, wide: wide, token: token) }
+        searchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        // First search: say so straight away. Later ones keep the old list up until the new one lands.
+        if searchResults.isHidden { showSearchRows([SearchRow(kind: .message, title: "Searching\u{2026}")]) }
+    }
+
+    private func showSearchRows(_ rows: [SearchRow]) {
+        searchRows = rows
+        searchResults.reloadData()
+        searchResults.isHidden = false
+        view.bringSubviewToFront(searchResults)
+        updateScopeBar()
+        view.bringSubviewToFront(searchBar)
+    }
+
+    /// Runs the profile search built into Instagram's own page, through the page's own code. The
+    /// plain web addresses for this (account_serp, topsearch) were removed and now answer 404;
+    /// asking the page keeps working when Instagram renumbers its internal queries.
+    /// Instagram gives at most five profiles per search, and none for some half-typed names, so
+    /// this also follows up to three of its keyword suggestions: until something matches while
+    /// you type, or all three for a wide search.
+    private static let profileSearchJS = #"""
+        const pause = (ms) => new Promise(r => setTimeout(r, ms));
+        let query, env, relay;
+        for (let i = 0; i < 12 && !relay; i++) {
+          try {
+            query = require('PolarisAPITopsearchQuery.graphql');
+            env = require('PolarisRelayEnvironment');
+            relay = require('relay-runtime');
+          } catch (_) { relay = null; await pause(300); }
+        }
+        if (!relay) return JSON.stringify({ error: 'unavailable' });
+        const locate = (o, key, depth) => {
+          if (!o || typeof o !== 'object' || depth > 6) return null;
+          if (Array.isArray(o[key])) return o[key];
+          for (const k of Object.keys(o)) { const hit = locate(o[k], key, depth + 1); if (hit) return hit; }
+          return null;
+        };
+        const ask = async (text) => {
+          const work = relay.fetchQuery(env.default || env, query.default || query, { data: {
+            context: 'blended', include_reel: 'true', query: text, rank_token: '', search_session_id: '',
+            search_surface: 'web_top_search' } }).toPromise();
+          const data = await Promise.race([work, pause(8000).then(() => { throw new Error('timeout'); })]);
+          const users = locate(data, 'users', 0);
+          if (!users) throw new Error('shape');
+          const words = locate(data, 'list', 0) || [];
+          return { users, words: words.map(w => w && w.keyword && w.keyword.name).filter(Boolean) };
+        };
+        const found = new Map();
+        const keep = (users) => { for (const x of users) {
+          const u = x.user || x;
+          if (u.username && !found.has(u.username)) found.set(u.username,
+            { u: u.username, n: u.full_name || '', v: !!u.is_verified, a: u.profile_pic_url || '' });
+        } };
         try {
-          const r = await fetch('/api/v1/fbsearch/account_serp/?query=' + q,
-            { headers: { 'x-ig-app-id': '936619743392459' }, credentials: 'include' });
-          if (!r.ok) return '[]';
-          const j = await r.json();
-          return JSON.stringify((j.users || []).slice(0, 12).map(x => {
-            const u = x.user || x;
-            return { u: u.username || '', n: u.full_name || '', v: !!u.is_verified, a: u.profile_pic_url || '' };
-          }).filter(x => x.u));
-        } catch (_) { return '[]'; }
+          const first = await ask(q);
+          keep(first.users);
+          for (const word of first.words.filter(w => w.toLowerCase() !== q.toLowerCase()).slice(0, 3)) {
+            if (!wide && found.size > 0) break;
+            try { keep((await ask(word)).users); } catch (_) { break; }
+          }
+          return JSON.stringify({ users: [...found.values()] });
+        } catch (e) { return JSON.stringify({ error: String((e && e.message) || e).slice(0, 80) }); }
         """#
-        webView.callAsyncJavaScript(js, arguments: ["q": enc], in: nil, in: .page) { [weak self] result in
-            guard let self else { return }
-            #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("-pgSearchDemo"),
-               let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let dbg: String
-                switch result { case .success(let v): dbg = "OK: \(v as? String ?? String(describing: v))"; case .failure(let e): dbg = "FAIL: \(e)" }
-                try? dbg.write(to: docs.appendingPathComponent("fetchdbg.txt"), atomically: true, encoding: .utf8)
-            }
-            #endif
-            // Ignore stale responses if the query moved on.
-            guard searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
-            var rows: [SearchRow] = [SearchRow(title: "See results for \u{201C}\(query)\u{201D}", isQuery: true)]
-            if case .success(let v) = result, let text = v as? String,
-               let data = text.data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                for item in arr {
-                    guard let u = item["u"] as? String, !u.isEmpty else { continue }
-                    let avatar = (item["a"] as? String).flatMap(URL.init(string:))
-                    rows.append(SearchRow(username: u, title: u, subtitle: item["n"] as? String ?? "",
-                                          avatar: avatar, verified: item["v"] as? Bool ?? false))
+
+    private func fetchAccounts(_ query: String, wide: Bool, token: Int) {
+        webView.callAsyncJavaScript(Self.profileSearchJS, arguments: ["q": query, "wide": wide],
+                                    in: nil, in: .page) { [weak self] result in
+            guard let self, token == searchToken, onSearchScreen else { return }
+            var users: [SearchRow]?
+            if case .success(let v) = result, let data = (v as? String)?.data(using: .utf8),
+               let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = answer["users"] as? [[String: Any]] {
+                users = list.compactMap { item in
+                    guard let u = item["u"] as? String, Self.isUsername(u) else { return nil }
+                    return SearchRow(username: u, title: u, subtitle: item["n"] as? String ?? "",
+                                     avatar: (item["a"] as? String).flatMap(URL.init(string:)),
+                                     verified: item["v"] as? Bool ?? false)
                 }
             }
-            searchRows = rows
-            searchResults.isHidden = false
-            view.bringSubviewToFront(searchResults)
-            view.bringSubviewToFront(searchBar)
-            searchResults.reloadData()
+            noteHealth(["profileSearch": users != nil])
+            #if DEBUG
+            if users == nil { print("[pg] profile search failed:", result) }
+            #endif
+            showSearchRows(rows(for: query, users: users))
         }
+    }
+
+    /// nil users = the search itself failed, which is said out loud rather than shown as "nothing found".
+    private func rows(for query: String, users: [SearchRow]?) -> [SearchRow] {
+        var rows: [SearchRow] = []
+        if !profilesOnly { rows.append(SearchRow(kind: .posts, title: "See posts for \u{201C}\(query)\u{201D}")) }
+        rows += users ?? []
+        if users == nil {
+            rows.append(SearchRow(kind: .message, title: "Profile search isn\u{2019}t working right now. Try again in a moment."))
+        } else if users?.isEmpty == true {
+            rows.append(SearchRow(kind: .message, title: "No profiles found"))
+        }
+        // Know the exact username? This opens it without needing search at all.
+        let name = query.hasPrefix("@") ? String(query.dropFirst()) : query
+        if profilesOnly || users?.isEmpty != false, Self.isUsername(name),
+           users?.contains(where: { $0.username.lowercased() == name.lowercased() }) != true {
+            rows.append(SearchRow(kind: .openUsername, username: name, title: "Open @\(name)"))
+        }
+        return rows
+    }
+
+    private static func isUsername(_ text: String) -> Bool {
+        text.range(of: #"^[A-Za-z0-9._]{1,30}$"#, options: .regularExpression) != nil
     }
 }
 
 // MARK: - Search results list
 
 extension BrowserViewController: UITableViewDataSource, UITableViewDelegate {
+    /// While you reply to a note, keep the page where it is: iOS scrolls it when the keyboard comes
+    /// up, which pushes the reply card off the screen (it already sits clear of the keyboard).
+    /// (The search list shares this callback, being a scroll view too.)
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard noteOpen, scrollView === webView.scrollView, scrollView.contentOffset != .zero else { return }
+        scrollView.contentOffset = .zero
+    }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { searchRows.count }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "hit", for: indexPath)
         let row = searchRows[indexPath.row]
         cell.backgroundColor = .clear
-        cell.selectionStyle = .gray
+        cell.selectionStyle = row.kind == .message ? .none : .gray
         var config = UIListContentConfiguration.subtitleCell()
+        config.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+        config.imageProperties.reservedLayoutSize = CGSize(width: 44, height: 44) // text lines up in every row
         config.textProperties.color = .white
         config.secondaryTextProperties.color = UIColor.white.withAlphaComponent(0.55)
-        config.imageProperties.cornerRadius = row.isQuery ? 0 : 22
+        config.imageProperties.cornerRadius = row.kind == .user ? 22 : 0
         config.imageProperties.maximumSize = CGSize(width: 44, height: 44)
-        if row.isQuery {
-            config.text = row.title
-            config.secondaryText = nil
+        config.text = row.title
+        switch row.kind {
+        case .posts:
             config.image = UIImage(systemName: "magnifyingglass")?.withTintColor(.white, renderingMode: .alwaysOriginal)
-        } else {
-            config.text = row.verified ? "\(row.username)  ✔︎" : row.username
+        case .openUsername:
+            config.image = UIImage(systemName: "person.crop.circle")?.withTintColor(.white, renderingMode: .alwaysOriginal)
+        case .message:
+            config.textProperties.color = UIColor.white.withAlphaComponent(0.55)
+        case .user:
+            if row.verified { config.text = "\(row.username)  \u{2714}\u{FE0E}" }
             config.secondaryText = row.subtitle.isEmpty ? nil : row.subtitle
             config.image = placeholderAvatar()
-            if let url = row.avatar { loadAvatar(url, into: tableView, at: indexPath) }
         }
         cell.contentConfiguration = config
+        if row.kind == .user, let url = row.avatar { loadAvatar(url, into: cell, in: tableView, at: indexPath) }
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        guard indexPath.row < searchRows.count else { return }
         let row = searchRows[indexPath.row]
-        searchBar.resignFirstResponder()
-        hideSearchResults()
-        if row.isQuery {
-            loadKeywordResults(searchBar.text ?? "")
-        } else if row.username.range(of: #"^[A-Za-z0-9._]{1,40}$"#, options: .regularExpression) != nil,
-                  let url = URL(string: "https://www.instagram.com/\(row.username)/") {
-            searchBar.text = nil
+        switch row.kind {
+        case .message:
+            return
+        case .posts:
+            let query = searchBar.text ?? ""
+            searchBar.resignFirstResponder()
+            loadKeywordResults(query)
+        case .user, .openUsername:
+            guard Self.isUsername(row.username), let url = URL(string: "https://www.instagram.com/\(row.username)/") else { return }
+            endSearch()
             safeLoad(url)
         }
     }
@@ -1191,9 +1643,9 @@ extension BrowserViewController: UITableViewDataSource, UITableViewDelegate {
     }
 
     /// Avatars are fetched cookie-free from Instagram's image servers, cached in memory.
-    private func loadAvatar(_ url: URL, into tableView: UITableView, at indexPath: IndexPath) {
+    private func loadAvatar(_ url: URL, into cell: UITableViewCell, in tableView: UITableView, at indexPath: IndexPath) {
         if let cached = avatarCache.object(forKey: url as NSURL) {
-            setCellImage(cached, tableView, indexPath); return
+            setImage(cached, on: cell); return
         }
         guard let host = url.host?.lowercased(),
               Privacy.host(host, isWithin: "fbcdn.net") || Privacy.host(host, isWithin: "cdninstagram.com") else { return }
@@ -1205,14 +1657,13 @@ extension BrowserViewController: UITableViewDataSource, UITableViewDelegate {
             DispatchQueue.main.async {
                 // Still the same row, and the query hasn't changed underneath it?
                 guard indexPath.row < self.searchRows.count, self.searchRows[indexPath.row].avatar == url else { return }
-                self.setCellImage(image, tableView, indexPath)
+                if let cell = tableView.cellForRow(at: indexPath) { self.setImage(image, on: cell) }
             }
         }.resume()
     }
 
-    private func setCellImage(_ image: UIImage, _ tableView: UITableView, _ indexPath: IndexPath) {
-        guard let cell = tableView.cellForRow(at: indexPath),
-              var config = cell.contentConfiguration as? UIListContentConfiguration else { return }
+    private func setImage(_ image: UIImage, on cell: UITableViewCell) {
+        guard var config = cell.contentConfiguration as? UIListContentConfiguration else { return }
         config.image = image
         config.imageProperties.cornerRadius = 22
         config.imageProperties.maximumSize = CGSize(width: 44, height: 44)

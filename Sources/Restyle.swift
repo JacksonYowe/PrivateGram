@@ -17,7 +17,10 @@ enum Restyle {
         main[role="main"] { padding-top: 50px !important; }
         """,
 
-        "all": #"div:has(> div[role="button"] svg[aria-label="Messages"]):not(:has(main, a, input, textarea, [role="dialog"])) { visibility: hidden !important; }"#,
+        // Hidden suggested posts keep 1px: Instagram measures every post to decide what to draw next,
+        // and one it can't measure (display: none) leaves the feed blank further down.
+        "all": #"article[data-pg-hide] { height: 1px !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; } article[data-pg-hide] > * { display: none !important; } article[data-pg-hide="bar"] { height: 36px !important; } article[data-pg-hide="bar"]::before { content: "Suggested post hidden"; display: block; font: 13px/36px -apple-system, system-ui; text-align: center; color: #8e8e8e; } "#
+            + #"div:has(> div[role="button"] svg[aria-label="Messages"]):not(:has(main, a, input, textarea, [role="dialog"])) { visibility: hidden !important; }"#,
 
         // An open chat: full screen like the app — no strip of profile pictures down the side and
         // no website bottom bar.
@@ -43,6 +46,15 @@ enum Restyle {
         div:has(> div > section > main[role="main"]) > div:not(:has(main)) { display: none !important; }
         main div[role="navigation"] > div { width: 100% !important; height: 100% !important; background: #000 !important; border: 0 !important; }
         main div[role="navigation"] > div > div:last-child { padding-bottom: 64px !important; }
+        /* A note's reply card opens outside that list at desktop size, so it gets the same
+           enlargement, near the top of the screen where the keyboard can't cover it. */
+        [data-pg-note] {
+          position: fixed !important; zoom: 3.3; left: 16px !important; top: 14px !important;
+          right: auto !important; bottom: auto !important; transform: none !important; z-index: 20 !important;
+          border-radius: 12px; box-shadow: 0 0 0 2000px rgba(0,0,0,.6) !important;
+        }
+        /* Its emoji picker opens off the screen; the iPhone keyboard has emoji already. */
+        [data-pg-note] [role="button"]:has(svg[aria-label="Emoji"]) { display: none !important; }
         """,
 
 
