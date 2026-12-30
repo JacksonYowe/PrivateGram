@@ -7,6 +7,72 @@ built yet. "Check first" marks something that must be tried on a phone before bu
 Ground rule: change how the page looks and behaves on the phone; never add automated requests,
 clicks or polling. Test against saved or made-up pages where possible, not a live account.
 
+## Top priority: post like the real app
+
+Goal: stories, music, posts, Reels and voice messages without leaving PrivateGram.
+
+**How it works.** Make the story natively on the phone, then hand the finished file to Instagram's
+own upload page. The person taps Instagram's real buttons; the app never taps or posts for them.
+
+### Step 0. Test before building (decides everything below)
+
+A throwaway Debug screen: a second web view on the same login, with an ordinary iPhone Safari user
+agent and without the Mac disguise, tracker blocking still on. It is the same switch Safari makes
+with "Request Desktop Website". Look only; post nothing. Record:
+
+1. Does "Your story" / "+" appear, or the "get the app" wall?
+2. Does its file button accept video, or only photos? (Reports conflict.)
+3. Which tools come after choosing a file (Close Friends, text, mentions)?
+
+Stop if Instagram shows a security check.
+
+### Step 1. "+" button and create menu
+
+Native menu: Story, Post, Reel. Post and Reel open the uploader the desktop site already has.
+Story opens the story screen from Step 0, full screen, and closes back to where you were.
+
+### Step 2. Story composer
+
+- 1080 x 1920 canvas: camera or photo library, pinch and drag, text styles, emoji, drawing
+  (PencilKit), filters (Core Image).
+- Export with AVFoundation: H.264 and AAC, up to 60 seconds. Photos without music stay JPEG.
+- Hand-over: `webView(_:runOpenPanelWith:initiatedByFrame:)` (iOS 18.4+, confirmed in the SDK)
+  returns the finished file when the person taps Instagram's upload button. On older iOS, save to
+  Photos and pick it by hand.
+- Delete the temporary file afterwards. Strip location from photos and videos.
+
+### Step 3. Music
+
+- Songs come from Files: your own audio or royalty-free tracks. Pick the part to use, set the
+  volume, fade in and out. A photo plus a song becomes a 15 second video.
+- An optional song label with title and artist, drawn into the picture.
+- If the story page refuses video, stories get no music, but the same editor can still make a Reel
+  with music, because the desktop site takes video there.
+
+Honest limits:
+- Not Instagram's music library, and the label can't be tapped. No website route to either was found.
+- Apple Music and Spotify songs can't be used (copy protection and their terms).
+- Instagram may mute or block a video if it recognises a commercial song.
+
+### Step 4. Voice messages
+
+The desktop site is reported to support recording these, but the app refuses the microphone every
+time (`requestMediaCapturePermissionFor`). Allow it only on Instagram's own page inside an open
+chat, ask each time, and never allow the camera with it. Update the README's promise to match. Try calls
+only after this works; the tracker blocker may stop them.
+
+### Optional: the real app for library music
+
+Only for people who also keep Instagram installed: save the story to Photos and open Instagram,
+then add the tappable song there. Off by default, because that app tracks you.
+
+### Not doing
+
+- Unofficial Instagram logins or upload tools: they pose as Meta's app and put the account at risk.
+- Meta's publishing API: needs a professional account, which generally can't be private, and has no
+  library music.
+- Interactive polls, questions and links: no website support found, and drawn ones wouldn't work.
+
 ## 1. Fix things that do the wrong thing
 
 | Problem | Where | Fix |
@@ -86,7 +152,8 @@ a chosen time away. Reuse the existing app-switcher cover and keep it up until u
 - Hidden story views, read-receipt blocking, deleted-message logs: tampers with Instagram's
   requests and overrides what other people chose.
 - Instant push: Apple doesn't allow it on a free account.
-- "Open in Instagram" buttons: they need Meta's app installed, which this app exists to avoid.
+- "Open in Instagram" buttons everywhere: they need Meta's app installed, which this app exists to
+  avoid. The one optional exception is library music, above.
 
 ## Who builds what
 
@@ -96,5 +163,6 @@ Most sections edit `Skin.swift` and `BrowserViewController.swift`, so build them
 | --- | --- |
 | Lists, docs, log digging (2, README) | Haiku |
 | Clearly specified changes (1, 3, 7) | Sonnet |
-| Judgement calls and anything on the live page (4, 5, 6) | Opus |
+| Story composer, music editor and create menu (posting steps 1 to 3) | Sonnet |
+| Judgement calls and anything on the live page (posting steps 0 and 4; sections 4, 5, 6) | Opus |
 | Review of every change before it is committed | Opus |
