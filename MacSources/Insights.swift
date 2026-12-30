@@ -88,7 +88,11 @@ final class InsightsModel: ObservableObject {
         }
     }
 
-    var canUnfollowTab: Bool { tab == .notFollowingBack || tab == .following }
+    /// Off on purpose: this account was soft-locked before, and unfollowing from outside Instagram's
+    /// own buttons is the likeliest thing to do it again. Unfollow on the profile page instead.
+    static let unfollowEnabled = false
+
+    var canUnfollowTab: Bool { Self.unfollowEnabled && (tab == .notFollowingBack || tab == .following) }
 
 
     // MARK: Snapshot persistence
@@ -214,6 +218,7 @@ final class InsightsModel: ObservableObject {
     // MARK: Unfollow (safety-gated, one tap, no dialog)
 
     func unfollow(_ user: IGUser) {
+        guard Self.unfollowEnabled else { return }
         resetDailyCountIfNeeded()
         guard let runner else { return }
         if halted { status = haltedMessage(); return }

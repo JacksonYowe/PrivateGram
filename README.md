@@ -52,6 +52,9 @@ client can hide that.
 
 **Mac**
 - Instagram's desktop layout in its own sandboxed window.
+- **Follower Insights** (Account menu, ⇧⌘I): followers, following, who left and who doesn't follow
+  back, with CSV export. Reading only, slowly paced; its unfollow button is switched off in the code
+  because automated unfollowing can get an account locked.
 - **Privacy** menu (blocking switch, what's protected), **Reset** menu (clean slate / cache only),
   **Sign In with Email Link…** (⌘L).
 
