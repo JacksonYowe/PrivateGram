@@ -23,12 +23,19 @@ final class BrowserViewController: UIViewController {
     /// The chat a reel was opened from. While set, that one reel plays and Back returns to the chat.
     private var chatReelReturn: String?
     private var navHideWork: DispatchWorkItem?
+    private var bannerWork: DispatchWorkItem?
     /// Unread counts that arrived before sign-in was recognised.
     private var pendingBadges: (dms: Int?, activity: Bool?)?
     /// Recent loads of the Following feed, to notice Instagram bouncing it in a loop.
     private var followingLoads: [Date] = []
     private var followingBroken = false
     private let offlineBanner = UILabel()
+    private typealias Badges = (dms: Int?, activity: Bool?)
+    /// Home, set aside with its feed and scroll position while you're on another tab.
+    private var parkedHome: (webView: WKWebView, badges: Badges?, at: Date)?
+    private var latestBadges: Badges?
+    /// What Home said before it was set aside. Old news, so it's ignored until it changes.
+    private var staleBadges: Badges?
     /// A note's reply card is open in the Messages inbox (see `scrollViewDidScroll`).
     private var noteOpen = false
     private let errorView = UILabel()
@@ -180,9 +187,9 @@ final class BrowserViewController: UIViewController {
         createButton.addAction(UIAction { [weak self] _ in self?.showCreateMenu() }, for: .touchUpInside)
         createButton.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(createButton)
-        offlineBanner.text = "Can't reach Instagram"
         offlineBanner.font = .preferredFont(forTextStyle: .subheadline)
         offlineBanner.textAlignment = .center
+        offlineBanner.adjustsFontSizeToFitWidth = true
         offlineBanner.textColor = .white
         offlineBanner.backgroundColor = UIColor(white: 0.2, alpha: 1)
         offlineBanner.isHidden = true
@@ -231,8 +238,22 @@ final class BrowserViewController: UIViewController {
     /// Builds a fresh web view. Also used after "erase everything", so no page, history or
     /// in-memory state from the old session survives.
     private func installWebView() {
-        tearDownWebView()
+        dropParkedHome()
+        if let old = webView { discard(old) }
+        attach(makeWebView())
+        tabBar.isHidden = true
+        signedInWithNativeNav = false
+    }
 
+    private func addScripts(to controller: WKUserContentController) {
+        controller.addUserScript(
+            WKUserScript(source: Privacy.pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        controller.addUserScript(UploadViewController.videoFix) // the plain Post flow needs it too
+        controller.addUserScript(
+            WKUserScript(source: Skin.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Skin.world))
+    }
+
+    private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Privacy.dataStoreID)
         config.allowsInlineMediaPlayback = true
@@ -241,11 +262,7 @@ final class BrowserViewController: UIViewController {
         config.preferences.isFraudulentWebsiteWarningEnabled = false // don't send URL hashes to Safe Browsing
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.defaultWebpagePreferences.preferredContentMode = .mobile
-        config.userContentController.addUserScript(
-            WKUserScript(source: Privacy.pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        config.userContentController.addUserScript(UploadViewController.videoFix) // the plain Post flow needs it too
-        config.userContentController.addUserScript(
-            WKUserScript(source: Skin.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Skin.world))
+        addScripts(to: config.userContentController)
         config.userContentController.add(WeakMessageHandler(self), contentWorld: Skin.world, name: Skin.messageName)
         #if DEBUG
         // Dev-only (launch with -pgLogMQ): remember which media queries the page asks.
@@ -258,7 +275,6 @@ final class BrowserViewController: UIViewController {
         #endif
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        self.webView = webView
         webView.customUserAgent = Privacy.userAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -269,13 +285,22 @@ final class BrowserViewController: UIViewController {
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.scrollView.delegate = self
 
         let refresh = UIRefreshControl()
         refresh.addTarget(self, action: #selector(pullToRefresh(_:)), for: .valueChanged)
         webView.scrollView.refreshControl = refresh
 
         webView.translatesAutoresizingMaskIntoConstraints = false
+        return webView
+    }
+
+    /// Puts a web view on screen as the current one.
+    private func attach(_ webView: WKWebView) {
+        self.webView = webView
+        noteOpen = false
+        latestBadges = nil
+        staleBadges = nil
+        webView.scrollView.delegate = self
         view.insertSubview(webView, belowSubview: tabBar)
 
         // When the native bar is up, the web view runs underneath it by exactly the height of
@@ -283,14 +308,13 @@ final class BrowserViewController: UIViewController {
         // never modified.
         webBottomToTabBar = webView.bottomAnchor.constraint(equalTo: tabBar.topAnchor)
         webBottomToSafeArea = webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
+        webBottomToTabBar.constant = webNavHeight
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webBottomToSafeArea,
+            tabBar.isHidden ? webBottomToSafeArea : webBottomToTabBar,
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-        tabBar.isHidden = true
-        signedInWithNativeNav = false
 
         // Instagram is a single-page app; this fires on every in-page navigation too.
         urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
@@ -300,6 +324,8 @@ final class BrowserViewController: UIViewController {
                 self.noteOpen = false
                 // Only Instagram's own pages get the native bar (the bar reports come from them).
                 if !Privacy.host(self.webView.url?.host, isWithin: "instagram.com") { self.signedInWithNativeNav = false }
+                // Home was opened some other way, so the one set aside is no longer needed.
+                if self.webView.url != nil, self.currentPath == "/" { self.dropParkedHome() }
                 self.updateChrome()
             }
         }
@@ -311,18 +337,65 @@ final class BrowserViewController: UIViewController {
         errorView.isHidden = false
     }
 
-    /// Stops and removes the current web view so nothing it runs can touch storage any more.
-    private func tearDownWebView() {
-        guard let old = webView else { return }
-        urlObservation = nil
+    /// Stops and removes a web view so nothing it runs can touch storage any more.
+    private func discard(_ old: WKWebView) {
+        if old === webView { urlObservation = nil }
         old.navigationDelegate = nil
         old.uiDelegate = nil
         old.scrollView.delegate = nil
-        noteOpen = false
         old.stopLoading()
         old.configuration.userContentController.removeAllUserScripts()
         old.configuration.userContentController.removeAllScriptMessageHandlers()
         old.removeFromSuperview()
+    }
+
+    // MARK: - Keeping your place on Home
+
+    /// Loading another tab in the same web view would lose the feed, so Home is taken off screen
+    /// as it is (paused) and the other tab gets a web view of its own. Never more than these two.
+    private func parkHome() {
+        guard tabBar.selected == .home, signedInWithNativeNav, !webView.isLoading, rulesState == .ready else { return }
+        dropParkedHome()
+        let home: WKWebView = webView
+        urlObservation = nil
+        home.setAllMediaPlaybackSuspended(true)
+        home.scrollView.delegate = nil
+        home.scrollView.setContentOffset(home.scrollView.contentOffset, animated: false) // stop any glide
+        home.removeFromSuperview()
+        let badges = latestBadges
+        attach(makeWebView())
+        parkedHome = (home, badges, Date())
+    }
+
+    /// False if there's nothing worth going back to: after half an hour a new feed is more use.
+    private func returnHome() -> Bool {
+        guard let parked = parkedHome else { return false }
+        guard parked.at.timeIntervalSinceNow > -30 * 60, isFollowing(parked.webView) == (homeURL != Self.home) else {
+            dropParkedHome()
+            return false
+        }
+        parkedHome = nil
+        discard(webView)
+        navHideWork?.cancel()
+        attach(parked.webView)
+        latestBadges = parked.badges
+        staleBadges = parked.badges
+        parked.webView.setAllMediaPlaybackSuspended(false)
+        errorView.isHidden = true
+        signedInWithNativeNav = true
+        updateChrome()
+        return true
+    }
+
+    private func dropParkedHome() {
+        guard let parked = parkedHome else { return }
+        parkedHome = nil
+        discard(parked.webView)
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        dropParkedHome()
     }
 
     // MARK: - Shields gate
@@ -786,15 +859,26 @@ final class BrowserViewController: UIViewController {
         // Your profile link isn't known yet (it's learned from the page within a second).
         if tab == .profile && profilePath == nil { return }
         chatReelReturn = nil
+        if tab == .home {
+            // From a post or profile opened off the feed, step back to the feed as you left it.
+            if tabBar.selected == .home, let feed = webView.backForwardList.backList.last(where: { $0.url == homeURL }) {
+                webView.go(to: feed)
+                return
+            }
+            tabBar.select(tab)
+            if !returnHome() { safeLoad(homeURL) }
+            return
+        }
+        parkHome()
         tabBar.select(tab)
-        if tab == .home { safeLoad(homeURL); return }
         // A plain navigation, the same as typing the address: no scripted clicks for Instagram
         // to notice.
         let href = Skin.fallbackPath(for: tab, profilePath: profilePath)
         if let url = URL(string: href, relativeTo: Self.home)?.absoluteURL { safeLoad(url) }
     }
 
-    private var showsFollowing: Bool { webView.url?.query?.contains("variant=following") == true }
+    private var showsFollowing: Bool { isFollowing(webView) }
+    private func isFollowing(_ webView: WKWebView) -> Bool { webView.url?.query?.contains("variant=following") == true }
 
     // MARK: - Create
 
@@ -860,9 +944,19 @@ final class BrowserViewController: UIViewController {
             safeLoad(url)
             return
         }
+        if msg["type"] as? String == "health" {
+            guard let checks = msg["checks"] as? [String: Bool] else { return }
+            noteHealth(checks)
+            return
+        }
         if msg["type"] as? String == "badges" {
             let dms = ((msg["dms"] as? Int) ?? (msg["dms"] as? Double).map(Int.init)).map { max(0, min($0, 999)) }
             let activity = msg["activity"] as? Bool
+            if let stale = staleBadges {
+                if stale == (dms, activity) { return }
+                staleBadges = nil
+            }
+            latestBadges = (dms, activity)
             if signedInWithNativeNav {
                 Alerts.shared.requestPermissionIfNeeded()
                 Alerts.shared.update(dms: dms, activity: activity, currentPath: currentPath)
@@ -925,6 +1019,22 @@ final class BrowserViewController: UIViewController {
         updateChrome()
     }
 
+    private func noteHealth(_ checks: [String: Bool]) {
+        guard let first = Health.record(checks).first else { return }
+        showBanner("Not working: \(first). Shake for details.", seconds: 6)
+    }
+
+    private func showBanner(_ text: String, seconds: Double = 3) {
+        offlineBanner.text = text
+        offlineBanner.isHidden = false
+        view.bringSubviewToFront(offlineBanner)
+        UIAccessibility.post(notification: .announcement, argument: text)
+        bannerWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.offlineBanner.isHidden = true }
+        bannerWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
     /// The iPhone share sheet for a post or reel (the "More" button in Instagram's share screen).
     private func presentShareSheet(_ msg: [String: Any]) {
         guard presentedViewController == nil,
@@ -965,6 +1075,7 @@ final class BrowserViewController: UIViewController {
             onShieldsChange: { [weak self] enabled in
                 guard let self else { return }
                 Privacy.shieldsEnabled = enabled
+                dropParkedHome()
                 if enabled && rulesState == .failed {
                     // Never leave an unprotected page running while protection retries.
                     webView.stopLoading()
@@ -980,6 +1091,14 @@ final class BrowserViewController: UIViewController {
                 guard let self else { return }
                 followingBroken = false
                 if currentPath == "/", showsFollowing != (homeURL != Self.home) { safeLoad(homeURL) }
+            },
+            onHideChange: { [weak self] in
+                guard let self else { return }
+                let controller = webView.configuration.userContentController
+                controller.removeAllUserScripts()
+                addScripts(to: controller)
+                dropParkedHome()
+                if currentPath == "/" { webView.reload() }
             },
             onClearCache: { [weak self] done in
                 guard let self else { return }
@@ -1091,7 +1210,15 @@ extension BrowserViewController: WKNavigationDelegate {
         }
     }
 
+    /// True for the page on screen. One that moves or crashes while set aside isn't worth keeping.
+    private func isCurrent(_ webView: WKWebView) -> Bool {
+        if webView === self.webView { return true }
+        if webView === parkedHome?.webView { dropParkedHome() }
+        return false
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard isCurrent(webView) else { return }
         errorView.isHidden = true
         offlineBanner.isHidden = true
         // If Instagram ever stops supporting the Following address and keeps reloading it, use Home.
@@ -1102,6 +1229,7 @@ extension BrowserViewController: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard isCurrent(webView) else { return }
         // A reel opened from a chat doesn't scroll on to the next one.
         if chatReelReturn != nil, Skin.isReels(currentPath) {
             webView.evaluateJavaScript("window.__pgOneReel && window.__pgOneReel()", in: nil, in: Skin.world) { _ in }
@@ -1112,19 +1240,20 @@ extension BrowserViewController: WKNavigationDelegate {
         #if DEBUG
         print("[pg] provisional fail:", error)
         #endif
+        guard isCurrent(webView) else { return }
         let code = (error as NSError).code
         if code == NSURLErrorCancelled || code == 102 /* frame load interrupted by policy */ { return }
+        // A tab that never opened: go back to Home, which is still there.
+        if webView.backForwardList.currentItem == nil, returnHome() { showBanner("Can't reach Instagram"); return }
         if !webView.canGoBack { showError("Can't reach Instagram.\nPull down to try again."); return }
         // The old page is still up, so put the highlight back and say why nothing changed.
         updateChrome()
-        offlineBanner.isHidden = false
-        view.bringSubviewToFront(offlineBanner)
-        UIAccessibility.post(notification: .announcement, argument: offlineBanner.text)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.offlineBanner.isHidden = true }
+        showBanner("Can't reach Instagram")
     }
 
     /// Reload after a web-content crash, but give up after 3 crashes in a minute instead of looping.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard isCurrent(webView) else { return }
         let now = Date()
         recentCrashes = recentCrashes.filter { now.timeIntervalSince($0) < 60 } + [now]
         if recentCrashes.count <= 3 {
@@ -1142,7 +1271,7 @@ extension BrowserViewController: WKUIDelegate {
     /// "Open in new tab" links: keep Instagram in this view, send everything else out.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = action.request.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+        if webView === self.webView, let url = action.request.url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
             if isInAppPage(url) { safeLoad(url) } else { openOutside(url) }
         }
         return nil
@@ -1153,7 +1282,7 @@ extension BrowserViewController: WKUIDelegate {
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        let voiceMessage = type == .microphone && frame.isMainFrame && inChat
+        let voiceMessage = webView === self.webView && type == .microphone && frame.isMainFrame && inChat
             && Privacy.host(origin.host, isWithin: "instagram.com")
         decisionHandler(voiceMessage ? .prompt : .deny)
     }
@@ -1168,13 +1297,13 @@ extension BrowserViewController: WKUIDelegate {
     /// and always say where they came from.
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async {
-        guard frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return }
+        guard webView === self.webView, frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return }
         _ = await present(alert: message, from: frame.securityOrigin.host, confirm: false)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async -> Bool {
-        guard frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return false }
+        guard webView === self.webView, frame.isMainFrame, Privacy.isInAppHost(frame.securityOrigin.host) else { return false }
         return await present(alert: message, from: frame.securityOrigin.host, confirm: true)
     }
 
@@ -1197,7 +1326,7 @@ extension BrowserViewController: WKUIDelegate {
 
 extension BrowserViewController: WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
+        guard message.webView === webView, message.frameInfo.isMainFrame,
               Privacy.host(message.frameInfo.securityOrigin.host, isWithin: "instagram.com") else { return }
         handleSkinMessage(message.body)
     }
@@ -1410,6 +1539,7 @@ extension BrowserViewController: UISearchBarDelegate {
                                      verified: item["v"] as? Bool ?? false)
                 }
             }
+            noteHealth(["profileSearch": users != nil])
             #if DEBUG
             if users == nil { print("[pg] profile search failed:", result) }
             #endif

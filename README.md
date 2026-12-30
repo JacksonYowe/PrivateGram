@@ -41,7 +41,11 @@ client can hide that.
   music. Both hand the finished file to Instagram's own upload page, where you do the posting.
   Needs iOS 18.4 or later. The story page is Instagram's phone site, so it is told the truth
   about being an iPhone.
-- Optional Following-only home feed.
+- Home keeps your place when you visit another tab (for up to half an hour).
+- Suggested posts and ads are hidden from Home, going by Instagram's own labels. Optional
+  Following-only home feed.
+- **Instagram check** in the Privacy panel: says which features still work after Instagram changes
+  its website. Checked on the phone as you use it; nothing is sent anywhere.
 - A reel opened from a chat plays on its own, with a back arrow to the chat.
 - Share: Instagram's own share screen, plus a **More** button for the iOS share sheet.
 - Notifications: banners, sound and badges for new messages and activity — instantly while open,
@@ -66,6 +70,7 @@ client can hide that.
 | iPhone browser, navigation policy, share sheet | `Sources/BrowserViewController.swift` |
 | Native tab bar + isolated-world bridge script | `Sources/Skin.swift` |
 | Per-screen restyling (CSS) | `Sources/Restyle.swift` |
+| Feature check | `Sources/Health.swift` |
 | Story editor, reel maker, upload page | `Sources/StoryComposer.swift`, `ReelMaker.swift`, `UploadViewController.swift` |
 | Mac app | `MacSources/` |
 

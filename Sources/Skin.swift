@@ -82,11 +82,16 @@ enum Skin {
     /// Per-screen CSS (keys: all, home, reels, explore, inbox, direct, stories, post, other).
     static let styles: [String: String] = Restyle.css
 
+    static let hideKey = "hideSuggested"
+    /// Hide suggested posts and ads on Home. On unless switched off in the Privacy panel.
+    static var hidesExtras: Bool { UserDefaults.standard.object(forKey: hideKey) as? Bool ?? true }
+
     static var script: String {
         let data = (try? JSONSerialization.data(withJSONObject: styles)) ?? Data("{}".utf8)
         return scriptTemplate
             .replacingOccurrences(of: "__PG_STYLES__", with: String(decoding: data, as: UTF8.self))
             .replacingOccurrences(of: "__PG_BADGES__", with: badgeJS)
+            .replacingOccurrences(of: "__PG_HIDE__", with: hidesExtras ? "true" : "false")
     }
 
     private static let scriptTemplate = #"""
@@ -117,6 +122,95 @@ enum Skin {
       const report = (m) => { const r = JSON.stringify(m); if (r !== last) { last = r; post(m); } };
       let lastBadges = '', lastBadgeAt = 0;
       const BADGES = () => __PG_BADGES__;
+
+      // Is what this app relies on still there? Asked once per visit, after the page has settled,
+      // and only about things that should be on this screen. Sends yes/no per feature, nothing else.
+      let lastPath = '', visit = 0, myProfile = null;
+      const has = (s) => !!document.querySelector(s);
+      const health = () => {
+        const p = location.pathname, r = {};
+        const like = 'svg[aria-label="Like"], svg[aria-label="Unlike"]';
+        if (p === '/') {
+          const posts = has('article');
+          if (!posts && !nav) return null; // signed out, or never loaded
+          r.feed = posts;
+          r.bar = !!nav;
+          r.unread = has('svg[aria-label="Messages"]');
+          r.activity = has('svg[aria-label="Notifications"]');
+          if (posts) {
+            r.like = has(like);
+            r.share = has('svg[aria-label="Share" i], svg[aria-label="Share post" i]');
+          }
+        } else if (/^\/reels?\//.test(p)) {
+          if (!has('video')) return null;
+          r.reels = has('main[role="main"] > div:first-child > div video');
+          r.like = has(like);
+        } else if (/^\/direct\/inbox\/?$/.test(p)) {
+          if (!has('main')) return null;
+          r.inbox = has('main div[role="navigation"]');
+        } else if (/^\/direct\/t\//.test(p)) {
+          if (!has('[role="textbox"], textarea')) return null;
+          r.chat = has('svg[aria-label="Audio call"]');
+        } else if (/^\/explore\/?$/.test(p)) {
+          if (!has('main')) return null;
+          r.searchbox = has('[data-pg-searchbox]');
+        } else if (myProfile && p.replace(/\/$/, '') === myProfile.replace(/\/$/, '')) {
+          r.shareProfile = has('[data-pg-shareprofile]');
+        } else return null;
+        const lang = document.documentElement.lang;
+        if (lang) r.english = /^en/i.test(lang);
+        return r;
+      };
+      const healthSoon = () => {
+        const mine = ++visit;
+        setTimeout(() => {
+          if (mine !== visit || document.hidden || !navigator.onLine || document.readyState !== 'complete' || has('[role="dialog"]')) return;
+          const checks = health();
+          if (checks) post({ type: 'health', checks });
+        }, 9000);
+      };
+
+      // Hide suggested posts and ads on Home, going by Instagram's own label at the top of a post.
+      // Done as a post is added, before it's drawn. Instagram loads more to fill the gap, so after
+      // a few in a row the rest become thin bars: otherwise it would keep loading without end.
+      const HIDE = __PG_HIDE__;
+      const EXTRA = /^(suggested for you|sponsored|ad)$/i;
+      const hiddenPosts = new Map(); // by author: Instagram removes and re-adds posts as you scroll
+      const tidy = (post, isNew) => {
+        if (post.hasAttribute('data-pg-hide')) return;
+        const like = post.querySelector('svg[aria-label="Like"], svg[aria-label="Unlike"]');
+        const labelled = [...post.querySelectorAll('span, a, div')].some(e => !e.childElementCount
+          && EXTRA.test((e.textContent || '').trim())
+          // Above the Like button only, so a caption or comment saying "ad" doesn't count.
+          && (!like || (e.compareDocumentPosition(like) & Node.DOCUMENT_POSITION_FOLLOWING)));
+        if (!labelled) return;
+        const link = post.querySelector('a[href]');
+        const id = link && link.getAttribute('href');
+        let how = id && hiddenPosts.get(id);
+        if (!isNew && scrollY > 50) {
+          const r = post.getBoundingClientRect();
+          if (r.height > 0 && r.top < innerHeight) return; // never pull a post from under you
+        }
+        if (!how) {
+          let run = 0;
+          for (let p = post.previousElementSibling; p && p.hasAttribute('data-pg-hide'); p = p.previousElementSibling) run++;
+          how = run >= 6 ? 'bar' : 'gone';
+          if (id) hiddenPosts.set(id, how);
+        }
+        post.setAttribute('data-pg-hide', how);
+      };
+      const tidyAdded = (records) => {
+        if (!HIDE || location.pathname !== '/') return;
+        const posts = new Map();
+        for (const rec of records) for (const n of rec.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          const around = n.closest('article');
+          if (around && around !== n) { if (!posts.has(around)) posts.set(around, false); }
+          else if (around) posts.set(n, true);
+          else n.querySelectorAll('article').forEach(a => posts.set(a, true));
+        }
+        posts.forEach((isNew, post) => tidy(post, isNew));
+      };
       const scan = () => {
         try {
           const b = BADGES(), key = b.dms + '/' + b.activity;
@@ -125,6 +219,7 @@ enum Skin {
           if (key !== lastBadges || Date.now() - lastBadgeAt >= 2000) { lastBadges = key; lastBadgeAt = Date.now(); post({ type: 'badges', dms: b.dms, activity: b.activity }); }
         } catch (_) {}
         applyStyle();
+        if (location.pathname !== lastPath) { lastPath = location.pathname; healthSoon(); }
         // Tag Instagram's own (non-working) Explore search box so the CSS can hide it; a native
         // search bar replaces it.
         const sInp = document.querySelector('input[placeholder="Search"], input[aria-label="Search input"]');
@@ -164,6 +259,7 @@ enum Skin {
             return hit && !nav.contains(hit);
           });
         }
+        myProfile = null;
         let profile = null, avatar = null, avatarRect = null;
         // Your profile = the nav link whose path is a single username (works in every language).
         const KNOWN = ['explore', 'reels', 'direct', 'accounts', 'create', 'stories', 'notifications', 'p', 'reel'];
@@ -181,6 +277,7 @@ enum Skin {
             avatarRect = { x: r.left, y: r.top, w: r.width, h: r.height };
           }
         }
+        myProfile = profile;
         report({ type: 'nav', found: true, bottomBar, covered, navHeight: Math.round(rect.height), profile, avatar, avatarRect });
       };
 
@@ -371,11 +468,46 @@ enum Skin {
         if (onList(e)) { e.preventDefault(); e.stopImmediatePropagation(); }
       }, true);
 
+      // Coming back to Home after another tab, Instagram re-measures its list and moves the page.
+      // Remember the post on screen when the page was hidden, and hold it there while that settles.
+      const authorOf = (post) => { const l = post.querySelector('a[href]'); return l ? l.getAttribute('href') : ''; };
+      const captionOf = (post) => (post.textContent || '').replace(/[\d,.]+/g, '').slice(0, 80);
+      let place = null, holding = 0;
+      const letGo = () => { holding = 0; };
+      for (const type of ['touchstart', 'pointerdown', 'wheel']) addEventListener(type, letGo, { capture: true, passive: true });
+      document.addEventListener('visibilitychange', () => {
+        letGo();
+        if (location.pathname !== '/') { place = null; return; }
+        if (document.hidden) {
+          const post = scrollY > 50 && [...document.querySelectorAll('article')].find(a => {
+            const r = a.getBoundingClientRect(); return r.height > 50 && r.bottom > 80;
+          });
+          place = post ? { post, author: authorOf(post), caption: captionOf(post), top: post.getBoundingClientRect().top } : null;
+          return;
+        }
+        if (!place) return;
+        const mine = holding = Date.now(), was = place;
+        const hold = () => {
+          if (holding !== mine || Date.now() - mine > 2500 || location.pathname !== '/') return;
+          // Instagram may have rebuilt the post, so look it up again if the old one is gone.
+          if (!was.post.isConnected) was.post = [...document.querySelectorAll('article')]
+            .find(a => authorOf(a) === was.author && captionOf(a) === was.caption) || was.post;
+          if (was.post.isConnected) {
+            const off = was.post.getBoundingClientRect().top - was.top;
+            if (Math.abs(off) > 1) scrollBy({ top: off, behavior: 'instant' });
+          }
+          requestAnimationFrame(hold);
+        };
+        hold();
+      });
+
       const start = () => {
         scan();
         markNotes();
+        if (HIDE && location.pathname === '/') document.querySelectorAll('article').forEach(a => tidy(a, false));
         // At most four checks a second, however busy the page is.
-        new MutationObserver(() => {
+        new MutationObserver((records) => {
+          tidyAdded(records);
           markNotes();
           if (!pending) { pending = true; setTimeout(() => { pending = false; scan(); }, 250); }
         }).observe(document.documentElement, { childList: true, subtree: true });

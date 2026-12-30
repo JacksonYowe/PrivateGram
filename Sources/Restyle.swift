@@ -17,7 +17,10 @@ enum Restyle {
         main[role="main"] { padding-top: 50px !important; }
         """,
 
-        "all": #"div:has(> div[role="button"] svg[aria-label="Messages"]):not(:has(main, a, input, textarea, [role="dialog"])) { visibility: hidden !important; }"#,
+        // Hidden suggested posts keep 1px: Instagram measures every post to decide what to draw next,
+        // and one it can't measure (display: none) leaves the feed blank further down.
+        "all": #"article[data-pg-hide] { height: 1px !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; } article[data-pg-hide] > * { display: none !important; } article[data-pg-hide="bar"] { height: 36px !important; } article[data-pg-hide="bar"]::before { content: "Suggested post hidden"; display: block; font: 13px/36px -apple-system, system-ui; text-align: center; color: #8e8e8e; } "#
+            + #"div:has(> div[role="button"] svg[aria-label="Messages"]):not(:has(main, a, input, textarea, [role="dialog"])) { visibility: hidden !important; }"#,
 
         // An open chat: full screen like the app — no strip of profile pictures down the side and
         // no website bottom bar.

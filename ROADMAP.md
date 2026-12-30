@@ -7,7 +7,7 @@ built yet. "Check first" marks something that must be tried on a phone before bu
 Ground rule: change how the page looks and behaves on the phone; never add automated requests,
 clicks or polling. Test against saved or made-up pages where possible, not a live account.
 
-## Status, 30 December 2026
+## Status, 31 December 2026
 
 **Built:** "+" menu, photo story editor, reel maker with your own music, voice message permission,
 the section 1 fixes, expiry date with reminder and `tools/renew.sh`, Following-only feed, reels from
@@ -21,9 +21,17 @@ chats playing once, app lock.
 - iPhones load only a chosen video's size until it plays, which left Instagram's uploader waiting
   forever. `UploadViewController.videoFix` gets it past that.
 
-**Not built:** Mac Follower Insights source (section 2), keeping your place between tabs (tried
-`go(to:)`: the feed came back at the top, so it was removed), the health check (section 5), hiding
-suggested posts and ads.
+**Built after that:**
+- **Mac Follower Insights:** it was on GitHub all along (version 1.3), just missing from this checkout.
+  Merged, with unfollowing switched off (`unfollowEnabled`). The installed Mac app has not been
+  replaced, so its unfollow button still works until it is.
+- **Keeping your place:** Home is set aside in its own web view while you're on another tab, at most
+  two at once. This overrides section 4's "no second web view": going back in history always
+  reloaded the feed. Dropped when memory runs low or after 30 minutes.
+- **Feature check** (section 5): 13 checks, `Sources/Health.swift`.
+- **Hiding suggested posts and ads:** about two thirds of posts seen in testing were suggestions.
+  Hidden posts must keep 1px of height, or Instagram's list stops drawing further down. No ad was
+  ever seen in testing, so the "Sponsored" rule is untested.
 
 ## Top priority: post like the real app
 

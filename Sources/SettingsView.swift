@@ -4,6 +4,7 @@ struct SettingsView: View {
     @State var shieldsEnabled: Bool
     let onShieldsChange: (Bool) -> Void
     let onFeedChange: () -> Void
+    let onHideChange: () -> Void
     let onClearCache: (@escaping () -> Void) -> Void
     let onWipe: () -> Void
     let onHome: () -> Void
@@ -18,6 +19,7 @@ struct SettingsView: View {
     @State private var lockProblem: String?
     @AppStorage(AppLock.delayKey) private var lockDelay = AppLock.defaultDelay
     @AppStorage("followingOnly") private var followingOnly = false
+    @AppStorage(Skin.hideKey) private var hideExtras = true
 
     private func signIn() {
         guard let url = Privacy.loginLink(from: loginText) else { loginError = true; return }
@@ -76,10 +78,12 @@ struct SettingsView: View {
                 Section {
                     Toggle("Following feed only", isOn: $followingOnly)
                         .onChange(of: followingOnly) { onFeedChange() }
+                    Toggle("Hide suggested posts and ads", isOn: $hideExtras)
+                        .onChange(of: hideExtras) { onHideChange() }
                 } header: {
                     Text("Feed")
                 } footer: {
-                    Text("Home shows only people you follow, newest first. If Instagram stops supporting it, the normal feed opens instead.")
+                    Text("Home shows only people you follow, newest first. If Instagram stops supporting it, the normal feed opens instead. Hiding goes by Instagram\u{2019}s own \u{201C}Suggested for you\u{201D} and \u{201C}Sponsored\u{201D} labels.")
                 }
 
                 Section {
@@ -115,6 +119,26 @@ struct SettingsView: View {
                     Label("Screen hidden in the app switcher", systemImage: "eye.slash")
                 }
                 .font(.subheadline)
+
+                Section {
+                    DisclosureGroup {
+                        ForEach(Health.checks, id: \.key) { check in
+                            switch Health.state(check.key) {
+                            case .working: Label(check.name, systemImage: "checkmark.circle.fill").tint(.green)
+                            case .broken: Label("\(check.name): not working", systemImage: "exclamationmark.triangle.fill").tint(.orange)
+                            case .unknown: Label("\(check.name): not checked yet", systemImage: "circle.dotted").tint(.secondary)
+                            }
+                        }
+                        .font(.subheadline)
+                    } label: {
+                        let broken = Health.broken.count
+                        Text(broken == 0 ? "Everything checked is working" : "\(broken) not working")
+                    }
+                } header: {
+                    Text("Instagram check")
+                } footer: {
+                    Text("Instagram changes its website often. Each feature is checked as you use the app, and marked after three misses in a row. Results stay on this phone.")
+                }
 
                 if let expires = Expiry.date {
                     Section {
