@@ -1,8 +1,8 @@
 # Roadmap
 
 Ideas for the iPhone app, in build order. Written 30 December 2026 from a code audit, an inventory
-of everything that depends on Instagram's page, and research into similar apps. Nothing here is
-built yet. "Check first" marks something that must be tried on a phone before building on it.
+of everything that depends on Instagram's page, and research into similar apps. The Status section
+says what is built; the rest is the original plan. "Check first" marks something that must be tried on a phone before building on it.
 
 Ground rule: change how the page looks and behaves on the phone; never add automated requests,
 clicks or polling. Test against saved or made-up pages where possible, not a live account.

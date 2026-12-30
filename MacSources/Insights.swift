@@ -69,7 +69,7 @@ final class InsightsModel: ObservableObject {
 
     var runner: ((String) async -> String?)?
 
-    // Conservative because this account was recently soft-locked. Not user-editable.
+    // Conservative because fast unfollowing can get an account locked. Not user-editable.
     private let dailyUnfollowCap = 10
     private let minUnfollowGap: TimeInterval = 45   // plus jitter
 
@@ -88,8 +88,8 @@ final class InsightsModel: ObservableObject {
         }
     }
 
-    /// Off on purpose: this account was soft-locked before, and unfollowing from outside Instagram's
-    /// own buttons is the likeliest thing to do it again. Unfollow on the profile page instead.
+    /// Off on purpose: unfollowing from outside Instagram's own buttons can get an account locked.
+    /// Unfollow on the profile page instead.
     static let unfollowEnabled = false
 
     var canUnfollowTab: Bool { Self.unfollowEnabled && (tab == .notFollowingBack || tab == .following) }
