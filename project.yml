@@ -50,8 +50,9 @@ targets:
         UIViewControllerBasedStatusBarAppearance: true
         # Only used if YOU pick "Take Photo/Video" in the upload picker. The app never asks on its own.
         NSCameraUsageDescription: Only used when you choose to take a photo or video to post.
-        NSMicrophoneUsageDescription: Only used when you choose to record a video to post.
+        NSMicrophoneUsageDescription: Only used when you record a voice message in a chat or a video to post.
         NSPhotoLibraryAddUsageDescription: Only used when you choose to save an image.
+        NSFaceIDUsageDescription: Used to unlock the app when you turn on the app lock.
         ITSAppUsesNonExemptEncryption: false
         # Background App Refresh for message/activity checks (local notifications only).
         UIBackgroundModes:

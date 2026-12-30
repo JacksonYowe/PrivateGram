@@ -35,11 +35,19 @@ enum BackgroundCheck {
     final class Checker: NSObject, WKNavigationDelegate {
         private var webView: WKWebView?
         private var finished: CheckedContinuation<Bool, Never>?
+        private var cancelled = false, failed = false
+        private var started = ContinuousClock.now
+        private var previous: (dms: Int, activity: Bool?)?
+
+        /// Seconds between reads, when a zero starts to count, and when to give up.
+        private static let interval = 2.0, zeroAfter = 8.0, limit = 22.0
 
         func run() async -> Bool {
             guard Alerts.shared.enabled else { return true }
+            started = .now
             // Protection first: no rules, no load.
             guard let rules = await Privacy.compileRules() else { return false }
+            guard !cancelled else { return false } // iOS ran out of time while the rules compiled
             let config = WKWebViewConfiguration()
             config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Privacy.dataStoreID)
             config.preferences.isFraudulentWebsiteWarningEnabled = false
@@ -55,32 +63,85 @@ enum BackgroundCheck {
 
             return await withCheckedContinuation { continuation in
                 finished = continuation
-                // Give the page time to load and show its unread indicators, then read them.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in self?.read() }
+                // The load may already have failed or been cancelled before we got here.
+                if cancelled || failed { finish(false); return }
+                scheduleRead()
+                // Backstop in case a read never comes back.
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(0, Self.limit - elapsed)) { [weak self] in
+                    self?.finish(false)
+                }
             }
         }
 
-        func cancel() { finish(false) }
+        func cancel() {
+            cancelled = true
+            finish(false)
+        }
+
+        private var elapsed: Double {
+            let d = started.duration(to: .now).components
+            return Double(d.seconds) + Double(d.attoseconds) / 1e18
+        }
+
+        private func scheduleRead() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.interval) { [weak self] in self?.read() }
+        }
 
         private func read() {
-            guard let web = webView else { return }
+            guard finished != nil, let web = webView else { return }
             web.evaluateJavaScript(Skin.badgeJS, in: nil, in: .defaultClient) { [weak self] result in
-                guard let self else { return }
+                guard let self, finished != nil else { return }
+                var dms: Int?, activity: Bool?
                 if case .success(let value) = result, let dict = value as? [String: Any] {
-                    let dms = (dict["dms"] as? Int) ?? (dict["dms"] as? Double).map(Int.init)
-                    Alerts.shared.update(dms: dms.map { max(0, min($0, 999)) }, activity: dict["activity"] as? Bool)
-                    finish(dms != nil)
-                } else {
-                    finish(false)
+                    dms = ((dict["dms"] as? Int) ?? (dict["dms"] as? Double).map(Int.init)).map { max(0, min($0, 999)) }
+                    activity = dict["activity"] as? Bool
                 }
+                // A freshly loaded page shows its menu (reading as zero) before the counts arrive.
+                // So early zeros are ignored, and later ones must repeat, as Alerts requires,
+                // before they clear the badge. A real count is passed on at once.
+                let settled = elapsed >= Self.zeroAfter
+                Alerts.shared.update(dms: dms == 0 && !settled ? nil : dms,
+                                     activity: activity == false && !settled ? nil : activity)
+                if let dms {
+                    let agrees = previous.map { $0.dms == dms && $0.activity == activity } ?? false
+                    // For zero, keep reading until Alerts has seen enough to believe it.
+                    let enough = dms > 0 || (settled && Alerts.shared.unreadMessages == 0
+                        && (activity != false || !Alerts.shared.hasActivity))
+                    if agrees && enough { finish(true); return }
+                    previous = (dms, activity)
+                } else {
+                    previous = nil
+                }
+                if elapsed + Self.interval < Self.limit { scheduleRead() } else { finish(previous != nil) }
             }
         }
 
         private func finish(_ ok: Bool) {
             webView?.stopLoading()
             webView = nil
-            finished?.resume(returning: ok)
-            finished = nil
+            let continuation = finished
+            finished = nil // so it can only resume once
+            continuation?.resume(returning: ok)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            loadFailed(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            loadFailed(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            failed = true
+            finish(false)
+        }
+
+        private func loadFailed(_ error: Error) {
+            // A redirect replacing one load with another reports "cancelled"; that isn't a failure.
+            guard (error as NSError).code != NSURLErrorCancelled else { return }
+            failed = true
+            finish(false)
         }
 
         // Stay on Instagram only; never follow anything elsewhere.

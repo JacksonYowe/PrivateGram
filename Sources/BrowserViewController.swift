@@ -18,6 +18,17 @@ final class BrowserViewController: UIViewController {
     private var lastNavSeen = Date.distantPast
     private var revealWork: DispatchWorkItem?
     private var avatarKey: String?
+    /// "+" on Home: story, reel with music, or post.
+    private let createButton = UIButton(type: .system)
+    /// The chat a reel was opened from. While set, that one reel plays and Back returns to the chat.
+    private var chatReelReturn: String?
+    private var navHideWork: DispatchWorkItem?
+    /// Unread counts that arrived before sign-in was recognised.
+    private var pendingBadges: (dms: Int?, activity: Bool?)?
+    /// Recent loads of the Following feed, to notice Instagram bouncing it in a loop.
+    private var followingLoads: [Date] = []
+    private var followingBroken = false
+    private let offlineBanner = UILabel()
     /// A note's reply card is open in the Messages inbox (see `scrollViewDidScroll`).
     private var noteOpen = false
     private let errorView = UILabel()
@@ -73,7 +84,7 @@ final class BrowserViewController: UIViewController {
 
         tabBar.isHidden = true
         tabBar.onSelect = { [weak self] tab in self?.tabSelected(tab) }
-        tabBar.onCreate = { [weak self] in self?.revealInstagramBar() }
+        tabBar.onCreate = { [weak self] in self?.showCreateMenu() }
         tabBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tabBar)
         NSLayoutConstraint.activate([
@@ -161,6 +172,32 @@ final class BrowserViewController: UIViewController {
             chatBackButton.widthAnchor.constraint(equalToConstant: 44),
             chatBackButton.heightAnchor.constraint(equalToConstant: 44),
         ])
+        createButton.setImage(UIImage(systemName: "plus.app", withConfiguration:
+            UIImage.SymbolConfiguration(pointSize: 23, weight: .regular)), for: .normal)
+        createButton.tintColor = .white
+        createButton.accessibilityLabel = "Create"
+        createButton.isHidden = true
+        createButton.addAction(UIAction { [weak self] _ in self?.showCreateMenu() }, for: .touchUpInside)
+        createButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(createButton)
+        offlineBanner.text = "Can't reach Instagram"
+        offlineBanner.font = .preferredFont(forTextStyle: .subheadline)
+        offlineBanner.textAlignment = .center
+        offlineBanner.textColor = .white
+        offlineBanner.backgroundColor = UIColor(white: 0.2, alpha: 1)
+        offlineBanner.isHidden = true
+        offlineBanner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(offlineBanner)
+        NSLayoutConstraint.activate([
+            createButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -48),
+            createButton.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 30),
+            createButton.widthAnchor.constraint(equalToConstant: 44),
+            createButton.heightAnchor.constraint(equalToConstant: 44),
+            offlineBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            offlineBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            offlineBanner.bottomAnchor.constraint(equalTo: tabBar.topAnchor),
+            offlineBanner.heightAnchor.constraint(equalToConstant: 36),
+        ])
         // Swipe in from the left edge to leave a chat (also when there's no page to go back to).
         let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwipe(_:)))
         edge.edges = .left
@@ -206,6 +243,7 @@ final class BrowserViewController: UIViewController {
         config.defaultWebpagePreferences.preferredContentMode = .mobile
         config.userContentController.addUserScript(
             WKUserScript(source: Privacy.pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        config.userContentController.addUserScript(UploadViewController.videoFix) // the plain Post flow needs it too
         config.userContentController.addUserScript(
             WKUserScript(source: Skin.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Skin.world))
         config.userContentController.add(WeakMessageHandler(self), contentWorld: Skin.world, name: Skin.messageName)
@@ -297,8 +335,14 @@ final class BrowserViewController: UIViewController {
             ruleList = await Privacy.compileRules()
             rulesState = ruleList == nil ? .failed : .ready
             applyShields()
-            safeLoad(pendingLoad ?? Self.home)
+            safeLoad(pendingLoad ?? homeURL)
         }
+    }
+
+    /// Home, or the Following feed if that's switched on in the Privacy panel.
+    private var homeURL: URL {
+        let following = UserDefaults.standard.bool(forKey: "followingOnly") && !followingBroken
+        return following ? URL(string: "https://www.instagram.com/?variant=following")! : Self.home
     }
 
     /// Every load goes through here, so nothing can reach the network before the rules apply.
@@ -665,6 +709,12 @@ final class BrowserViewController: UIViewController {
     /// Back to the Messages list: step back if that's where you came from, otherwise open it.
     @objc private func leaveChat() {
         UISelectionFeedbackGenerator().selectionChanged()
+        if let chat = chatReelReturn, Skin.isReels(currentPath) {
+            chatReelReturn = nil
+            if let item = webView.backForwardList.backList.last(where: { Skin.path($0.url.path, isIn: chat) }) { webView.go(to: item) }
+            else if let url = URL(string: chat, relativeTo: Self.home)?.absoluteURL { safeLoad(url) }
+            return
+        }
         if let back = webView.backForwardList.backItem, Skin.path(back.url.path, isIn: "/direct/inbox") {
             webView.goBack()
         } else {
@@ -680,8 +730,11 @@ final class BrowserViewController: UIViewController {
     private var onSearchScreen: Bool { Skin.path(currentPath, isIn: "/explore") }
 
     private func updateChrome() {
-        chatBackButton.isHidden = !inChat
-        if inChat { view.bringSubviewToFront(chatBackButton) }
+        let chatReel = chatReelReturn != nil && Skin.isReels(currentPath)
+        chatBackButton.isHidden = !(inChat || chatReel)
+        chatBackButton.accessibilityLabel = chatReel ? "Back to chat" : "Back to Messages"
+        if !chatBackButton.isHidden { view.bringSubviewToFront(chatBackButton) }
+        createButton.isHidden = !(signedInWithNativeNav && !revealWebNav && currentPath == "/")
         if onSearchScreen != !searchBar.isHidden {
             searchBar.isHidden = !onSearchScreen
             if !searchBar.isHidden { view.bringSubviewToFront(searchBar) }
@@ -722,6 +775,8 @@ final class BrowserViewController: UIViewController {
         // like the real app.
         if tab == tabBar.selected, Skin.tab(for: currentPath, profilePath: profilePath) == tab {
             let scroll = webView.scrollView
+            // The feed switch in the Privacy panel has changed since this page loaded.
+            if tab == .home, showsFollowing != (homeURL != Self.home) { safeLoad(homeURL); return }
             if scroll.contentOffset.y > 1 {
                 scroll.setContentOffset(CGPoint(x: 0, y: -scroll.adjustedContentInset.top), animated: true)
                 return
@@ -730,11 +785,53 @@ final class BrowserViewController: UIViewController {
         }
         // Your profile link isn't known yet (it's learned from the page within a second).
         if tab == .profile && profilePath == nil { return }
+        chatReelReturn = nil
         tabBar.select(tab)
+        if tab == .home { safeLoad(homeURL); return }
         // A plain navigation, the same as typing the address: no scripted clicks for Instagram
         // to notice.
         let href = Skin.fallbackPath(for: tab, profilePath: profilePath)
         if let url = URL(string: href, relativeTo: Self.home)?.absoluteURL { safeLoad(url) }
+    }
+
+    private var showsFollowing: Bool { webView.url?.query?.contains("variant=following") == true }
+
+    // MARK: - Create
+
+    private func showCreateMenu() {
+        guard presentedViewController == nil else { return }
+        let menu = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        if #available(iOS 18.4, *) { // the app can hand Instagram a finished file from here on
+            menu.addAction(UIAlertAction(title: "Photo story", style: .default) { [weak self] _ in self?.make(.story) })
+            menu.addAction(UIAlertAction(title: "Reel with music", style: .default) { [weak self] _ in self?.make(.reel) })
+        }
+        menu.addAction(UIAlertAction(title: "Post (tap Instagram\u{2019}s + below)", style: .default) { [weak self] _ in self?.revealInstagramBar() })
+        menu.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        menu.popoverPresentationController?.sourceView = createButton
+        present(menu, animated: true)
+    }
+
+    /// Make something in the app, then open Instagram's own upload page with it ready to pick.
+    private func make(_ kind: UploadViewController.Kind) {
+        webView.setAllMediaPlaybackSuspended(true)
+        let done: (URL) -> Void = { [weak self] file in
+            guard let self else { return }
+            let upload = UploadViewController(kind: kind, media: file, rules: ruleList)
+            upload.onClose = { [weak self] in self?.webView.setAllMediaPlaybackSuspended(false) }
+            dismiss(animated: true) { [weak self] in self?.present(upload, animated: true) }
+        }
+        let cancel: () -> Void = { [weak self] in
+            self?.dismiss(animated: true)
+            self?.webView.setAllMediaPlaybackSuspended(false)
+        }
+        let maker: UIViewController
+        switch kind {
+        case .story: maker = UIHostingController(rootView: StoryComposerView(onDone: done, onCancel: cancel))
+        case .reel: maker = UIHostingController(rootView: ReelMakerView(onDone: done, onCancel: cancel))
+        }
+        maker.modalPresentationStyle = .fullScreen
+        maker.overrideUserInterfaceStyle = .dark
+        present(maker, animated: true)
     }
 
     /// Long-press Home: the native bar steps aside for a few seconds so you can tap Instagram's
@@ -756,13 +853,22 @@ final class BrowserViewController: UIViewController {
         if msg["type"] as? String == "share" { presentShareSheet(msg); return }
         if msg["type"] as? String == "shareProfile" { presentProfileShare(); return }
         if msg["type"] as? String == "note" { noteOpen = msg["open"] as? Bool ?? false; return }
+        if msg["type"] as? String == "chatReel" {
+            guard let id = msg["id"] as? String, id.range(of: #"^[A-Za-z0-9_-]{5,64}$"#, options: .regularExpression) != nil,
+                  inChat, let url = URL(string: "https://www.instagram.com/reels/\(id)/") else { return }
+            chatReelReturn = currentPath
+            safeLoad(url)
+            return
+        }
         if msg["type"] as? String == "badges" {
             let dms = ((msg["dms"] as? Int) ?? (msg["dms"] as? Double).map(Int.init)).map { max(0, min($0, 999)) }
             let activity = msg["activity"] as? Bool
-            if let dms { tabBar.setMessagesBadge(dms) }
             if signedInWithNativeNav {
                 Alerts.shared.requestPermissionIfNeeded()
                 Alerts.shared.update(dms: dms, activity: activity, currentPath: currentPath)
+                tabBar.setMessagesBadge(Alerts.shared.enabled ? Alerts.shared.unreadMessages : (dms ?? 0))
+            } else {
+                pendingBadges = (dms, activity) // the page won't repeat an unchanged count
             }
             return
         }
@@ -778,6 +884,7 @@ final class BrowserViewController: UIViewController {
         // Instagram slides/redraws that bar while you scroll, which must not make ours jump away
         // (that's what let Instagram's own bar show through). Step aside only for a real sheet or
         // dialog, or if the bar has been gone for over a second (a page without one).
+        if found { navHideWork?.cancel(); navHideWork = nil }
         if found && !covered {
             lastNavSeen = Date()
             if bottomBar, height > 20, height < 100 { webNavHeight = height }
@@ -787,12 +894,20 @@ final class BrowserViewController: UIViewController {
         } else if !Skin.path(currentPath, isIn: "/direct/inbox") {
             // (The Messages inbox is laid out desktop-style with no bottom bar of Instagram's
             // own, but keeps the native one.)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                guard let self, Date().timeIntervalSince(lastNavSeen) > 1.1,
-                      !Skin.path(currentPath, isIn: "/direct/inbox") else { return }
+            navHideWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !Skin.path(currentPath, isIn: "/direct/inbox") else { return }
                 signedInWithNativeNav = false
                 updateChrome()
             }
+            navHideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+        }
+        if signedInWithNativeNav, let waiting = pendingBadges {
+            pendingBadges = nil
+            Alerts.shared.requestPermissionIfNeeded()
+            Alerts.shared.update(dms: waiting.dms, activity: waiting.activity, currentPath: currentPath)
+            tabBar.setMessagesBadge(Alerts.shared.enabled ? Alerts.shared.unreadMessages : (waiting.dms ?? 0))
         }
         if let profile = msg["profile"] as? String,
            profile.range(of: #"^/[A-Za-z0-9._]{1,30}/?$"#, options: .regularExpression) != nil {
@@ -860,6 +975,11 @@ final class BrowserViewController: UIViewController {
                 applyShields()
                 if webView.url == nil || webView.url?.absoluteString == "about:blank" { safeLoad(Self.home) }
                 else { webView.reload() }
+            },
+            onFeedChange: { [weak self] in
+                guard let self else { return }
+                followingBroken = false
+                if currentPath == "/", showsFollowing != (homeURL != Self.home) { safeLoad(homeURL) }
             },
             onClearCache: { [weak self] done in
                 guard let self else { return }
@@ -973,6 +1093,19 @@ extension BrowserViewController: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         errorView.isHidden = true
+        offlineBanner.isHidden = true
+        // If Instagram ever stops supporting the Following address and keeps reloading it, use Home.
+        if showsFollowing {
+            followingLoads = followingLoads.filter { $0.timeIntervalSinceNow > -10 } + [Date()]
+            if followingLoads.count >= 4 { followingBroken = true; followingLoads = []; safeLoad(Self.home) }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // A reel opened from a chat doesn't scroll on to the next one.
+        if chatReelReturn != nil, Skin.isReels(currentPath) {
+            webView.evaluateJavaScript("window.__pgOneReel && window.__pgOneReel()", in: nil, in: Skin.world) { _ in }
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -981,7 +1114,13 @@ extension BrowserViewController: WKNavigationDelegate {
         #endif
         let code = (error as NSError).code
         if code == NSURLErrorCancelled || code == 102 /* frame load interrupted by policy */ { return }
-        if !webView.canGoBack { showError("Can't reach Instagram.\nPull down to try again.") }
+        if !webView.canGoBack { showError("Can't reach Instagram.\nPull down to try again."); return }
+        // The old page is still up, so put the highlight back and say why nothing changed.
+        updateChrome()
+        offlineBanner.isHidden = false
+        view.bringSubviewToFront(offlineBanner)
+        UIAccessibility.post(notification: .announcement, argument: offlineBanner.text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.offlineBanner.isHidden = true }
     }
 
     /// Reload after a web-content crash, but give up after 3 crashes in a minute instead of looping.
@@ -1009,11 +1148,14 @@ extension BrowserViewController: WKUIDelegate {
         return nil
     }
 
-    /// Camera/microphone access from the web page is always refused.
+    /// The camera is always refused. The microphone can be asked for only by Instagram's own page in
+    /// an open chat (voice messages), and iOS asks you before anything is recorded.
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(.deny)
+        let voiceMessage = type == .microphone && frame.isMainFrame && inChat
+            && Privacy.host(origin.host, isWithin: "instagram.com")
+        decisionHandler(voiceMessage ? .prompt : .deny)
     }
 
     /// Motion/orientation sensors are refused too (they can be used to fingerprint a device).

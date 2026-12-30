@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @State var shieldsEnabled: Bool
     let onShieldsChange: (Bool) -> Void
+    let onFeedChange: () -> Void
     let onClearCache: (@escaping () -> Void) -> Void
     let onWipe: () -> Void
     let onHome: () -> Void
@@ -13,11 +14,22 @@ struct SettingsView: View {
     @State private var alertsOn = Alerts.shared.enabled
     @State private var loginText = ""
     @State private var loginError = false
+    @State private var lockOn = AppLock.shared.enabled
+    @State private var lockProblem: String?
+    @AppStorage(AppLock.delayKey) private var lockDelay = AppLock.defaultDelay
+    @AppStorage("followingOnly") private var followingOnly = false
 
     private func signIn() {
         guard let url = Privacy.loginLink(from: loginText) else { loginError = true; return }
         loginError = false
         onLoginLink(url)
+    }
+
+    private func setLock(_ on: Bool) {
+        AppLock.shared.setEnabled(on) { problem in
+            lockOn = AppLock.shared.enabled // only moves if you proved it's you
+            lockProblem = problem
+        }
     }
 
     var body: some View {
@@ -55,9 +67,36 @@ struct SettingsView: View {
                         .onChange(of: alertsOn) { _, value in
                             Alerts.shared.enabled = value
                             if value { Alerts.shared.requestPermissionIfNeeded(); BackgroundCheck.schedule() }
+                            Expiry.scheduleReminder()
                         }
                 } footer: {
                     Text("Banners and an app-icon badge for new messages and activity — instantly while the app is open, and from occasional background checks (iOS decides when, usually a few times a day). Made on your phone; nothing is sent anywhere.")
+                }
+
+                Section {
+                    Toggle("Following feed only", isOn: $followingOnly)
+                        .onChange(of: followingOnly) { onFeedChange() }
+                } header: {
+                    Text("Feed")
+                } footer: {
+                    Text("Home shows only people you follow, newest first. If Instagram stops supporting it, the normal feed opens instead.")
+                }
+
+                Section {
+                    Toggle("Lock with Face ID", isOn: Binding(get: { lockOn }, set: { setLock($0) }))
+                    if lockOn {
+                        Picker("Lock after", selection: $lockDelay) {
+                            Text("Immediately").tag(0)
+                            Text("1 minute").tag(60)
+                            Text("5 minutes").tag(300)
+                            Text("15 minutes").tag(900)
+                        }
+                    }
+                } header: {
+                    Text("App lock")
+                } footer: {
+                    Text(lockProblem ?? "Asks for Face ID, or your passcode, when you open the app. It hides the screen; it doesn't encrypt your login.")
+                        .foregroundStyle(lockProblem == nil ? Color.secondary : Color.red)
                 }
 
                 Section {
@@ -68,14 +107,22 @@ struct SettingsView: View {
                 }
 
                 Section("Always on") {
-                    Label("Shows Instagram a desktop Safari browser, not your phone model", systemImage: "theatermasks")
+                    Label("Shows Instagram a desktop Safari browser. Only the story upload page says it\u{2019}s an iPhone", systemImage: "theatermasks")
                     Label("No advertising ID, no device ID, no analytics", systemImage: "person.crop.circle.badge.xmark")
-                    Label("Location, camera, mic & motion sensors blocked for the website", systemImage: "location.slash")
+                    Label("Location, camera & motion sensors blocked. The mic works only for voice messages, and asks first", systemImage: "location.slash")
                     Label("Outside links open in your browser, tracking stripped", systemImage: "link")
                     Label("Data sealed in this app, never shared with Safari", systemImage: "lock.shield")
                     Label("Screen hidden in the app switcher", systemImage: "eye.slash")
                 }
                 .font(.subheadline)
+
+                if let expires = Expiry.date {
+                    Section {
+                        Label("Works until \(expires.formatted(date: .abbreviated, time: .shortened))", systemImage: "calendar")
+                    } footer: {
+                        Text("Renew it from your Mac with tools/renew.sh.")
+                    }
+                }
 
                 Section {
                     Button("Back to Home Feed", action: onHome)

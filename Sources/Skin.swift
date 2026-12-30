@@ -115,12 +115,14 @@ enum Skin {
 
       let nav = null, last = '';
       const report = (m) => { const r = JSON.stringify(m); if (r !== last) { last = r; post(m); } };
-      let lastBadges = '';
+      let lastBadges = '', lastBadgeAt = 0;
       const BADGES = () => __PG_BADGES__;
       const scan = () => {
         try {
           const b = BADGES(), key = b.dms + '/' + b.activity;
-          if (key !== lastBadges) { lastBadges = key; post({ type: 'badges', dms: b.dms, activity: b.activity }); }
+          // Repeated every few seconds even if unchanged: the app only believes a drop to zero
+          // after hearing it more than once.
+          if (key !== lastBadges || Date.now() - lastBadgeAt >= 2000) { lastBadges = key; lastBadgeAt = Date.now(); post({ type: 'badges', dms: b.dms, activity: b.activity }); }
         } catch (_) {}
         applyStyle();
         // Tag Instagram's own (non-working) Explore search box so the CSS can hide it; a native
@@ -134,7 +136,8 @@ enum Skin {
           }
         }
         // On your profile: relabel "View archive" to "Share profile" (it opens a native QR sheet).
-        for (const el of document.querySelectorAll('a[href], [role="button"], button')) {
+        // (Only on pages shaped like a profile; checking every button everywhere wastes battery.)
+        if (/^\/[A-Za-z0-9._]+\/?$/.test(location.pathname)) for (const el of document.querySelectorAll('a[href], [role="button"], button')) {
           const t = (el.textContent || '').trim();
           if (t === 'View archive' || t === 'Share profile') {
             el.setAttribute('data-pg-shareprofile', '');
@@ -211,7 +214,7 @@ enum Skin {
         if (/^\/direct\/t\//.test(location.pathname)) {
           const link = target.closest('a[href*="/reel"]');
           const m = link && /\/reels?\/([A-Za-z0-9_-]+)/.exec(link.getAttribute('href') || '');
-          if (m) { e.preventDefault(); e.stopImmediatePropagation(); location.assign('/reels/' + m[1] + '/'); return; }
+          if (m) { e.preventDefault(); e.stopImmediatePropagation(); post({ type: 'chatReel', id: m[1] }); return; }
         }
         const button = target.closest('[role="button"], button, a, svg');
         if (!button) return;
@@ -290,14 +293,21 @@ enum Skin {
         }
       }, true);
 
+      // Called by the app for a reel opened from a chat: stay on that reel.
+      window.__pgOneReel = () => {
+        const one = new CSSStyleSheet();
+        one.replaceSync('main[role="main"] > div:first-child { overflow: hidden !important; }');
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, one];
+      };
+
       let pending = false;
       // Double-tap a reel to like it (like the app). Touch events still reach this private world
       // even though the page is told it's a desktop browser. Only likes (never un-likes).
       const isReels = () => /^\/reels?(\/|$)/.test(location.pathname);
       const likeCurrentReel = (x, y) => {
         const svgs = [...document.querySelectorAll('svg[aria-label="Like"]')];
-        const svg = svgs.find(sv => { const r = sv.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 1 && r.width > 0; }) || svgs[0];
-        if (!svg) return; // already liked (its label becomes "Unlike")
+        const svg = svgs.find(sv => { const r = sv.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 1 && r.width > 0; });
+        if (!svg) return; // already liked (its label becomes "Unlike"); never reach for another reel's
         const btn = svg.closest('[role="button"], button, span, div');
         if (btn) btn.click();
         heartPop(x, y);
@@ -370,7 +380,7 @@ enum Skin {
           if (!pending) { pending = true; setTimeout(() => { pending = false; scan(); }, 250); }
         }).observe(document.documentElement, { childList: true, subtree: true });
         addEventListener('resize', scan);
-        setInterval(scan, 1000);
+        setInterval(scan, 4000); // a safety net; page changes trigger a check straight away
       };
       if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
       else start();
@@ -419,6 +429,7 @@ final class SkinTabBar: UIView {
             if tab == .home {
                 // Long-press Home = briefly show Instagram's own bar, to tap its "+" (new post).
                 button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(longPressedHome(_:))))
+                button.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Create") { [weak self] _ in self?.onCreate?(); return true }]
             }
             buttons[tab] = button
             stack.addArrangedSubview(button)
@@ -458,6 +469,9 @@ final class SkinTabBar: UIView {
 
     func select(_ tab: Skin.Tab) {
         selected = tab
+        for (key, button) in buttons {
+            if key == tab { button.accessibilityTraits.insert(.selected) } else { button.accessibilityTraits.remove(.selected) }
+        }
         refresh()
     }
 
@@ -471,6 +485,7 @@ final class SkinTabBar: UIView {
     /// Red unread count on the Messages tab, like the app.
     func setMessagesBadge(_ count: Int) {
         guard let button = buttons[.messages] else { return }
+        button.accessibilityValue = count > 0 ? "\(count) unread" : nil
         let tag = 9_001
         var label = button.viewWithTag(tag) as? UILabel
         if count <= 0 { label?.removeFromSuperview(); return }

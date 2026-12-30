@@ -7,6 +7,24 @@ built yet. "Check first" marks something that must be tried on a phone before bu
 Ground rule: change how the page looks and behaves on the phone; never add automated requests,
 clicks or polling. Test against saved or made-up pages where possible, not a live account.
 
+## Status, 30 December 2026
+
+**Built:** "+" menu, photo story editor, reel maker with your own music, voice message permission,
+the section 1 fixes, expiry date with reminder and `tools/renew.sh`, Following-only feed, reels from
+chats playing once, app lock.
+
+**What the look-only test found:**
+- The phone website offers "Your story" but accepts **one picture, no video**. So music goes on
+  reels, not stories.
+- Its own editor has text, drawing and stickers. Its text tool contains @-mention code, so a real tag
+  may be possible there. Not tried by posting.
+- iPhones load only a chosen video's size until it plays, which left Instagram's uploader waiting
+  forever. `UploadViewController.videoFix` gets it past that.
+
+**Not built:** Mac Follower Insights source (section 2), keeping your place between tabs (tried
+`go(to:)`: the feed came back at the top, so it was removed), the health check (section 5), hiding
+suggested posts and ads.
+
 ## Top priority: post like the real app
 
 Goal: stories, music, posts, Reels and voice messages without leaving PrivateGram.
